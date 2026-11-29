@@ -19,6 +19,18 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Generate Keystore if missing
+        run: |
+          if [ ! -f app/solvrik.jks ]; then
+            keytool -genkey -v -keystore app/solvrik.jks -keyalg RSA -keysize 2048 -validity 10000 -alias solvrik -storepass solvrik2026 -keypass solvrik2026 -dname "CN=Solvrik HQ, O=Solvrik, C=IN"
+          fi
+
+      - name: Upload Keystore Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: solvrik-keystore
+          path: app/solvrik.jks
+
       - name: Install Gradle 8.7
         run: |
           curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
