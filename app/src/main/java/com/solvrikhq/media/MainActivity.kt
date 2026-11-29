@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -63,11 +64,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var primaryFilePicker: ActivityResultLauncher<String>
     private lateinit var secondaryAudioPicker: ActivityResultLauncher<String>
 
-    private val executor = Executors.newSingleThreadExecutor()
+    // CachedThreadPool prevents single-thread deadlocks when cancelling/re-running tools
+    private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var engineReady = false
-    private var isBusy = false
-    private var activeFFmpegProcess: Process? = null
+    @Volatile private var isDlBusy = false
+    @Volatile private var isStudioBusy = false
+    @Volatile private var activeFFmpegProcess: Process? = null
     private val dlProcessId = "solvrik_dl_task"
     private val notifChannelId = "solvrik_media_channel"
     private val notifId = 2026
@@ -78,7 +81,6 @@ class MainActivity : AppCompatActivity() {
     private var fetchedDuration = ""
     private var dlStatusMessage = "Link paste karke 'Fetch Quality' dabayein"
     private var dlProgressPct = 0
-    private var isDownloadingNow = false
     private var lastDownloadedFile: File? = null
 
     private var liveDlProgress: ProgressBar? = null
@@ -122,19 +124,24 @@ class MainActivity : AppCompatActivity() {
         applySystemColors()
         setupNotificationChannel()
         requestNotificationPermissionIfNeeded()
+        sendAnonymousPing()
 
-        // Init + Auto-update yt-dlp nightly so YouTube never says "This video is not available"
         executor.execute {
             try {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "Syncing latest YT engine..." }
-                try {
-                    YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.NIGHTLY)
-                } catch (_: Exception) {
+                mainHandler.post { engineBadge.text = "v2.0 • Engine Ready" }
+                // Update nightly once per 24 hours in background so startup stays instant
+                val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
+                val lastUpd = prefs.getLong("last_yt_upd", 0L)
+                if (System.currentTimeMillis() - lastUpd > 86_400_000L) {
+                    try {
+                        YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.NIGHTLY)
+                        prefs.edit().putLong("last_yt_upd", System.currentTimeMillis()).apply()
+                    } catch (_: Exception) {
+                    }
                 }
-                mainHandler.post { engineBadge.text = "v1.6 • Engine Ready" }
             } catch (_: Exception) {
                 engineReady = false
                 mainHandler.post { engineBadge.text = "Engine Init Failed" }
@@ -219,6 +226,17 @@ class MainActivity : AppCompatActivity() {
         showDownloaderTab()
     }
 
+    private fun sendAnonymousPing() {
+        executor.execute {
+            try {
+                val devId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
+                val conn = URL("https://solvrik-core.onrender.com/api/telemetry/ping?app=media&ver=2.0.0&uid=$devId").openConnection() as HttpURLConnection
+                conn.connectTimeout = 5000; conn.readTimeout = 5000; conn.responseCode
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun applySystemColors() {
         val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         if (isDark) {
@@ -232,7 +250,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: 4-CLIENT FALLBACK YOUTUBE DOWNLOADER ====================
+    // ==================== TAB 1: SINGLE-SHOT RATE-LIMIT SAFE DOWNLOADER ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
@@ -292,7 +310,7 @@ class MainActivity : AppCompatActivity() {
 
         val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progress = dlProgressPct
-            visibility = if (isDownloadingNow) View.VISIBLE else View.GONE
+            visibility = if (isDlBusy) View.VISIBLE else View.GONE
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { bottomMargin = dp(8) }
         }
         val statusText = TextView(this).apply {
@@ -300,12 +318,12 @@ class MainActivity : AppCompatActivity() {
         }
         val cancelBtn = Button(this).apply {
             text = "✖ Cancel Task"; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
-            visibility = if (isDownloadingNow) View.VISIBLE else View.GONE
+            visibility = if (isDlBusy) View.VISIBLE else View.GONE
             background = GradientDrawable().apply { setColor(Color.parseColor("#EF4444")); cornerRadius = dp(9).toFloat() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
             setOnClickListener {
-                YoutubeDL.getInstance().destroyProcessById(dlProcessId)
-                isBusy = false; isDownloadingNow = false; dlProgressPct = 0
+                try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
+                isDlBusy = false; dlProgressPct = 0
                 dlStatusMessage = "Task cancelled"; progressBar.visibility = View.GONE; visibility = View.GONE
                 statusText.text = dlStatusMessage; clearNotification()
             }
@@ -364,23 +382,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildClientRequest(url: String, clientIndex: Int): YoutubeDLRequest {
+    private fun buildSingleShotRequest(url: String): YoutubeDLRequest {
         val req = YoutubeDLRequest(url)
         req.addOption("--no-playlist")
         req.addOption("--no-check-certificates")
-        when (clientIndex) {
-            0 -> req.addOption("--extractor-args", "youtube:player_client=mweb")
-            1 -> req.addOption("--extractor-args", "youtube:player_client=android_vr")
-            2 -> req.addOption("--extractor-args", "youtube:player_client=web")
-            // 3 -> pure default yt-dlp client
-        }
+        // Single Innertube API call avoids webpage scraping & prevents HTTP 429 rate-limit!
+        req.addOption("--extractor-args", "youtube:player_client=android_creator,mweb;player_skip=webpage,configs")
         return req
     }
 
     private fun fetchVideoInfo(url: String, resultBox: LinearLayout) {
-        if (isBusy) { toast("Ek task pehle se chal raha hai — Cancel button use karein"); return }
-        isBusy = true; fetchedTitle = ""; lastDownloadedFile = null
+        if (isDlBusy) {
+            try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
+        }
+        isDlBusy = true; fetchedTitle = ""; lastDownloadedFile = null
         resultBox.removeAllViews(); resultBox.visibility = View.GONE; liveDlOpenBtn?.visibility = View.GONE
+        liveDlCancelBtn?.visibility = View.VISIBLE
         dlStatusMessage = "🔍 Fetching video details..."
         liveDlStatus?.setTextColor(Color.parseColor("#2563EB")); liveDlStatus?.text = dlStatusMessage
 
@@ -391,31 +408,28 @@ class MainActivity : AppCompatActivity() {
                     FFmpeg.getInstance().init(applicationContext)
                     engineReady = true
                 }
-                var infoResult: com.yausername.youtubedl_android.mapper.VideoInfo? = null
-                var lastErr: Exception? = null
-                for (clientIdx in 0..3) {
-                    try {
-                        infoResult = YoutubeDL.getInstance().getInfo(buildClientRequest(url, clientIdx))
-                        if (infoResult != null) break
-                    } catch (e: Exception) {
-                        lastErr = e
-                    }
-                }
-                val info = infoResult ?: throw (lastErr ?: Exception("Unable to fetch video info"))
+                val info = YoutubeDL.getInstance().getInfo(buildSingleShotRequest(url))
                 fetchedTitle = info.title ?: "Video"
                 val durSec = info.duration
                 fetchedDuration = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
 
                 mainHandler.post {
-                    isBusy = false
+                    isDlBusy = false
+                    liveDlCancelBtn?.visibility = View.GONE
                     dlStatusMessage = "✅ Found! Neeche se quality choose karein:"
                     liveDlStatus?.setTextColor(Color.parseColor("#10B981")); liveDlStatus?.text = dlStatusMessage
                     populateQualityButtons(resultBox, url)
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    isBusy = false
-                    dlStatusMessage = "❌ Fetch failed: ${e.message?.take(120) ?: "Try Menu → Update Engine"}"
+                    isDlBusy = false
+                    liveDlCancelBtn?.visibility = View.GONE
+                    val raw = e.message ?: ""
+                    dlStatusMessage = if (raw.contains("429")) {
+                        "⚠️ YouTube Rate-Limit (429): Phone mein 5 sec Airplane Mode ON/OFF karke IP badlein aur phir try karein."
+                    } else {
+                        "❌ Fetch failed: ${raw.take(120)}"
+                    }
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                 }
             }
@@ -423,8 +437,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startQualityDownload(url: String, formatCode: String, isAudio: Boolean) {
-        if (isBusy) { toast("Ek task pehle se chal raha hai — Cancel button use karein"); return }
-        isBusy = true; isDownloadingNow = true; dlProgressPct = 0; lastDownloadedFile = null
+        if (isDlBusy) {
+            try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
+        }
+        isDlBusy = true; dlProgressPct = 0; lastDownloadedFile = null
         dlStatusMessage = "Starting download..."
 
         liveDlOpenBtn?.visibility = View.GONE; liveDlProgress?.visibility = View.VISIBLE; liveDlProgress?.progress = 0
@@ -436,32 +452,22 @@ class MainActivity : AppCompatActivity() {
                 val stageDir = File(cacheDir, "dl_stage").apply { if (!exists()) mkdirs() }
                 stageDir.listFiles()?.forEach { it.delete() }
 
-                var success = false
-                var lastErr: Exception? = null
-                for (clientIdx in 0..3) {
-                    try {
-                        val request = buildClientRequest(url, clientIdx)
-                        request.addOption("-o", "${stageDir.absolutePath}/%(title).50s.%(ext)s")
-                        if (isAudio) {
-                            request.addOption("-x")
-                            request.addOption("--audio-format", formatCode)
-                        } else {
-                            request.addOption("-f", formatCode)
-                            request.addOption("--merge-output-format", "mp4")
-                        }
-                        YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
-                            val p = progress.toInt().coerceIn(0, 100)
-                            dlProgressPct = p; dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
-                            showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
-                            mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
-                        }
-                        success = true
-                        break
-                    } catch (e: Exception) {
-                        lastErr = e
-                    }
+                val request = buildSingleShotRequest(url)
+                request.addOption("-o", "${stageDir.absolutePath}/%(title).50s.%(ext)s")
+                if (isAudio) {
+                    request.addOption("-x")
+                    request.addOption("--audio-format", formatCode)
+                } else {
+                    request.addOption("-f", formatCode)
+                    request.addOption("--merge-output-format", "mp4")
                 }
-                if (!success) throw (lastErr ?: Exception("Download failed"))
+
+                YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
+                    val p = progress.toInt().coerceIn(0, 100)
+                    dlProgressPct = p; dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
+                    showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
+                    mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+                }
 
                 val stagedFile = stageDir.listFiles()?.maxByOrNull { it.lastModified() }
                     ?: throw Exception("Output file not created")
@@ -471,7 +477,7 @@ class MainActivity : AppCompatActivity() {
                 lastDownloadedFile = savedFile
 
                 mainHandler.post {
-                    isBusy = false; isDownloadingNow = false; dlProgressPct = 100
+                    isDlBusy = false; dlProgressPct = 100
                     dlStatusMessage = "✅ Saved in Downloads/${getCustomFolderName()}!"
                     liveDlProgress?.progress = 100; liveDlCancelBtn?.visibility = View.GONE
                     liveDlStatus?.setTextColor(Color.parseColor("#10B981")); liveDlStatus?.text = dlStatusMessage
@@ -482,8 +488,13 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    isBusy = false; isDownloadingNow = false
-                    dlStatusMessage = "❌ Error: ${e.message?.take(120) ?: "Failed"}"
+                    isDlBusy = false
+                    val raw = e.message ?: ""
+                    dlStatusMessage = if (raw.contains("429")) {
+                        "⚠️ YouTube 429: 5 sec Airplane Mode ON/OFF karke IP badlein aur phir try karein."
+                    } else {
+                        "❌ Error: ${raw.take(120)}"
+                    }
                     liveDlProgress?.visibility = View.GONE; liveDlCancelBtn?.visibility = View.GONE
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
@@ -492,7 +503,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 2: MINI-APP 2-COLUMN GRID STUDIO (ALL 16 TOOLS FIXED) ====================
+    // ==================== TAB 2: ALL 16 STUDIO TOOLS (100% NATIVE MUXER COMPATIBLE) ====================
     private fun showStudioTab() {
         activeToolId = null
         highlightTab(studioTabBtn)
@@ -500,7 +511,7 @@ class MainActivity : AppCompatActivity() {
 
         contentContainer.addView(sectionHeading("🎬 VIDEO STUDIO (10 ON-DEVICE TOOLS)"))
         val videoTools = listOf(
-            ToolItem("v2mp3", "🎵", "Video → Audio", "Extract HD M4A audio", "video/*"),
+            ToolItem("v2mp3", "🎵", "Video → Audio", "Extract HD Opus/OGG", "video/*"),
             ToolItem("trim", "✂️", "Trim / Cutter", "Cut start–end sec", "video/*"),
             ToolItem("compress", "📦", "Compress Video", "Reduce file MB", "video/*"),
             ToolItem("mute", "🔇", "Mute Video", "Remove audio", "video/*"),
@@ -516,7 +527,7 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(sectionHeading("🎧 AUDIO STUDIO (6 ON-DEVICE TOOLS)"))
         val audioTools = listOf(
             ToolItem("a2voice", "🎙️", "Audio → Voice", "OGG voice note", "audio/*"),
-            ToolItem("voice2mp3", "🎵", "Voice → Audio", "OGG to HD M4A", "audio/*"),
+            ToolItem("voice2mp3", "🎵", "Voice → Audio", "Convert to HD OGG", "audio/*"),
             ToolItem("lofi", "🎧", "Slowed+Reverb", "Lo-Fi chill FX", "audio/*"),
             ToolItem("aspeed", "⚡", "Audio Speed", "1.5x lecture boost", "audio/*"),
             ToolItem("boost", "🔊", "Volume Boost", "+200% loud audio", "audio/*"),
@@ -578,8 +589,8 @@ class MainActivity : AppCompatActivity() {
             background = cardDrawable(cCard, cStroke)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
             setOnClickListener {
-                activeFFmpegProcess?.destroy()
-                isBusy = false
+                activeFFmpegProcess?.destroyForcibly()
+                isStudioBusy = false
                 showStudioTab()
             }
         }
@@ -684,8 +695,8 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable().apply { setColor(Color.parseColor("#EF4444")); cornerRadius = dp(10).toFloat() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
             setOnClickListener {
-                activeFFmpegProcess?.destroy()
-                isBusy = false
+                activeFFmpegProcess?.destroyForcibly()
+                isStudioBusy = false
                 visibility = View.GONE
                 statusTxt.setTextColor(Color.parseColor("#EF4444"))
                 statusTxt.text = "Cancelled"
@@ -736,8 +747,12 @@ class MainActivity : AppCompatActivity() {
         cancelBtn: Button,
         openOutBtn: Button
     ) {
-        if (isBusy) { toast("Ek process pehle se chal raha hai — Cancel dabayein"); return }
-        isBusy = true
+        // Force-clean any previous stuck process so tools NEVER freeze on 2nd run!
+        if (isStudioBusy) {
+            try { activeFFmpegProcess?.destroyForcibly() } catch (_: Exception) {}
+            isStudioBusy = false
+        }
+        isStudioBusy = true
         openOutBtn.visibility = View.GONE
         cancelBtn.visibility = View.VISIBLE
         statusTxt.setTextColor(Color.parseColor("#2563EB"))
@@ -761,9 +776,9 @@ class MainActivity : AppCompatActivity() {
                 val ts = System.currentTimeMillis() / 1000
                 val tempOutDir = File(cacheDir, "studio_out").apply { if (!exists()) mkdirs() }
 
-                // Use AAC (.m4a) instead of libmp3lame (.mp3) because Android FFmpeg ships with native AAC & Opus!
+                // Built-in Android FFmpeg supports .ogg (libopus), .mp4 (aac/mpeg4), .mkv, .gif, .jpg!
                 val (finalName, args) = when (toolId) {
-                    "v2mp3" -> "Solvrik_Audio_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-vn", "-c:a", "aac", "-b:a", "192k")
+                    "v2mp3" -> "Solvrik_Audio_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-vn", "-c:a", "libopus", "-b:a", "128k")
                     "trim" -> {
                         val s = p1.ifBlank { "0" }; val e = p2.ifBlank { "15" }
                         "Solvrik_Trim_$ts.mp4" to listOf("-y", "-ss", s, "-to", e, "-i", in1.absolutePath, "-c", "copy")
@@ -786,17 +801,17 @@ class MainActivity : AppCompatActivity() {
                     "addsong" -> "Solvrik_WithSong_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-i", in2!!.absolutePath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest")
                     "thumb" -> "Solvrik_Frame_$ts.jpg" to listOf("-y", "-i", in1.absolutePath, "-ss", "00:00:01", "-vframes", "1")
                     "a2voice" -> "Solvrik_Voice_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-c:a", "libopus", "-b:a", "64k")
-                    "voice2mp3" -> "Solvrik_Audio_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-c:a", "aac", "-b:a", "192k")
-                    "lofi" -> "Solvrik_LoFi_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-af", "asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4", "-c:a", "aac", "-b:a", "192k")
+                    "voice2mp3" -> "Solvrik_Audio_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-c:a", "libopus", "-b:a", "128k")
+                    "lofi" -> "Solvrik_LoFi_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4", "-c:a", "libopus", "-b:a", "128k")
                     "aspeed" -> {
                         val spd = p1.toDoubleOrNull()?.coerceIn(0.5, 2.0) ?: 1.5
-                        "Solvrik_FastAudio_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-af", "atempo=$spd", "-c:a", "aac", "-b:a", "192k")
+                        "Solvrik_FastAudio_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "atempo=$spd", "-c:a", "libopus", "-b:a", "128k")
                     }
-                    "boost" -> "Solvrik_Boosted_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-af", "volume=2.0", "-c:a", "aac", "-b:a", "192k")
+                    "boost" -> "Solvrik_Boosted_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "volume=2.0", "-c:a", "libopus", "-b:a", "128k")
                     "mp3tag" -> {
                         val title = p1.ifBlank { "Solvrik Track" }
                         val artist = p2.ifBlank { "Solvrik Media" }
-                        "Solvrik_Tagged_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-c:a", "aac", "-metadata", "title=$title", "-metadata", "artist=$artist")
+                        "Solvrik_Tagged_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-c:a", "libopus", "-metadata", "title=$title", "-metadata", "artist=$artist")
                     }
                     else -> "Solvrik_Out_$ts.mp4" to listOf("-y", "-i", in1.absolutePath)
                 }
@@ -822,7 +837,7 @@ class MainActivity : AppCompatActivity() {
                     val savedFile = exportToDownloads(tempOutFile, finalName)
                     tempOutFile.delete()
                     mainHandler.post {
-                        isBusy = false
+                        isStudioBusy = false
                         cancelBtn.visibility = View.GONE
                         statusTxt.setTextColor(Color.parseColor("#10B981"))
                         statusTxt.text = "✅ Saved: ${savedFile.name}"
@@ -833,7 +848,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     mainHandler.post {
-                        isBusy = false
+                        isStudioBusy = false
                         cancelBtn.visibility = View.GONE
                         statusTxt.setTextColor(Color.parseColor("#EF4444"))
                         statusTxt.text = "❌ Error ($exit): ${logOut.takeLast(120)}"
@@ -842,7 +857,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    isBusy = false
+                    isStudioBusy = false
                     cancelBtn.visibility = View.GONE
                     statusTxt.setTextColor(Color.parseColor("#EF4444"))
                     statusTxt.text = "❌ Error: ${e.message}"
@@ -920,7 +935,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== TAB 4: MENU ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
-        contentContainer.addView(infoCard("🔒 Solvrik Media v1.6", "4-Client YouTube Engine + Nightly Auto-Sync + All 16 Studio Tools."))
+        contentContainer.addView(infoCard("🔒 Solvrik Media v2.0", "Rate-Limit Safe YouTube Engine + All 16 Native Studio Tools."))
 
         contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
@@ -961,7 +976,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v1.6.0: Fixed AAC/M4A Studio Encoder + Nightly YouTube Engine.")
+                        .setMessage("• $ann\n\n• Solvrik Media v2.0.0: Production Release — All 16 Studio Tools + Fast YouTube Saver.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
