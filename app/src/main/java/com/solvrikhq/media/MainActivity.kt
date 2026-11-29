@@ -31,6 +31,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -82,18 +83,19 @@ class MainActivity : AppCompatActivity() {
     private var pendingParam2 = ""
     private var pendingFirstFileUri: Uri? = null
 
-    private val filePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null && pendingToolId.isNotBlank()) {
-            if (pendingToolId == "addsong_step1") {
-                pendingFirstFileUri = uri
-                pendingToolId = "addsong_step2"
-                toast("Ab Audio / Song file select karein")
-                filePicker.launch("audio/*")
-            } else {
-                runStudioTool(uri, pendingToolId)
+    private val filePicker: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            if (uri != null && pendingToolId.isNotBlank()) {
+                if (pendingToolId == "addsong_step1") {
+                    pendingFirstFileUri = uri
+                    pendingToolId = "addsong_step2"
+                    toast("Ab Audio / Song file select karein")
+                    filePicker.launch("audio/*")
+                } else {
+                    runStudioTool(uri, pendingToolId)
+                }
             }
         }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
