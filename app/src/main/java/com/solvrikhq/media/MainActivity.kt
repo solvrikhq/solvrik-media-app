@@ -124,7 +124,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v1.4 • Engine Ready" }
+                mainHandler.post { engineBadge.text = "v1.4.2 • Engine Ready" }
             } catch (_: Exception) {
                 engineReady = false
                 mainHandler.post { engineBadge.text = "Engine Init Failed" }
@@ -222,7 +222,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: YOUTUBE & REELS DOWNLOADER (NO JS RUNTIME NEEDED) ====================
+    // ==================== TAB 1: YOUTUBE & REELS DOWNLOADER ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
@@ -410,7 +410,6 @@ class MainActivity : AppCompatActivity() {
                 val request = YoutubeDLRequest(url)
                 request.addOption("--no-playlist")
                 request.addOption("--no-check-certificates")
-                // Android + iOS clients bypass JS/Deno challenge completely!
                 request.addOption("--extractor-args", "youtube:player_client=android,ios")
                 request.addOption("-o", "${outDir.absolutePath}/%(title).50s.%(ext)s")
                 if (isAudio) {
@@ -498,9 +497,7 @@ class MainActivity : AppCompatActivity() {
         while (i < items.size) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(8)
-                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
             }
             row.addView(makeGridCard(items[i], marginEnd = dp(4)))
             if (i + 1 < items.size) {
@@ -523,13 +520,10 @@ class MainActivity : AppCompatActivity() {
             }
             addView(TextView(this@MainActivity).apply { text = item.icon; textSize = 22f })
             addView(TextView(this@MainActivity).apply {
-                text = item.title; setTextColor(cText); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(4), 0, dp(2))
+                text = item.title; setTextColor(cText); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(4), 0, dp(2))
             })
             addView(TextView(this@MainActivity).apply { text = item.sub; setTextColor(cMuted); textSize = 11f })
-            setOnClickListener {
-                openToolWorkspace(item.id, "${item.icon} ${item.title}", item.sub, item.mime)
-            }
+            setOnClickListener { openToolWorkspace(item.id, "${item.icon} ${item.title}", item.sub, item.mime) }
         }
     }
 
@@ -667,13 +661,17 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(wsCard)
     }
 
-    private fun findExtractedFFmpegBinary(): File? {
-        val candidates = listOf(
-            File(filesDir, "youtubedl-android/packages/ffmpeg/usr/bin/ffmpeg"),
-            File(filesDir, "youtubedl-android/ffmpeg/ffmpeg"),
-            File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
-        )
-        return candidates.firstOrNull { it.exists() }
+    private fun buildDynamicLibPath(): String {
+        val paths = linkedSetOf<String>()
+        paths.add(applicationInfo.nativeLibraryDir)
+        listOf(noBackupFilesDir, filesDir, cacheDir).forEach { rootDir ->
+            rootDir?.walkTopDown()?.maxDepth(6)?.forEach { f ->
+                if (f.isFile && (f.name == "libavdevice.so" || f.name == "libavcodec.so" || f.name == "libc++_shared.so")) {
+                    f.parentFile?.absolutePath?.let { paths.add(it) }
+                }
+            }
+        }
+        return paths.joinToString(":")
     }
 
     private fun executeNativeFFmpegTool(uri: Uri, toolId: String, p1: String, p2: String, statusTxt: TextView, openOutBtn: Button) {
@@ -690,8 +688,8 @@ class MainActivity : AppCompatActivity() {
                     engineReady = true
                 }
 
-                val ffmpegBin = findExtractedFFmpegBinary() ?: throw Exception("FFmpeg engine not initialized yet")
-                ffmpegBin.setExecutable(true)
+                val ffmpegBin = File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
+                if (!ffmpegBin.exists()) throw Exception("FFmpeg binary missing")
 
                 val in1 = copyUriToCache(uri, "in1")
                 val in2 = if (toolId == "addsong" && selectedSecondAudioUri != null) copyUriToCache(selectedSecondAudioUri!!, "in2") else null
@@ -743,12 +741,7 @@ class MainActivity : AppCompatActivity() {
                 cmdList.add(outFile.absolutePath)
 
                 val pb = ProcessBuilder(cmdList)
-                val libDirs = listOf(
-                    File(filesDir, "youtubedl-android/packages/ffmpeg/usr/lib").absolutePath,
-                    applicationInfo.nativeLibraryDir,
-                    "/system/lib64"
-                ).joinToString(":")
-                pb.environment()["LD_LIBRARY_PATH"] = libDirs
+                pb.environment()["LD_LIBRARY_PATH"] = buildDynamicLibPath()
                 pb.redirectErrorStream(true)
                 val proc = pb.start()
                 val logOut = proc.inputStream.bufferedReader().readText()
@@ -809,7 +802,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== TAB 4: MENU ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
-        contentContainer.addView(infoCard("🔒 Solvrik Media v1.4", "2-Column Mini-App Studio • No-JS YouTube Engine • Custom Folder."))
+        contentContainer.addView(infoCard("🔒 Solvrik Media v1.4.2", "2-Column Mini-App Studio • No-JS YouTube Engine • Custom Folder."))
 
         contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
@@ -850,7 +843,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v1.4.0: 2-Column Mini-App Studio + Fixed YouTube & FFmpeg runtime.")
+                        .setMessage("• $ann\n\n• Solvrik Media v1.4.2: All 16 Studio Tools + YouTube Downloader active.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
