@@ -45,6 +45,7 @@ import androidx.core.content.FileProvider
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
@@ -52,6 +53,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
@@ -70,6 +72,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var isDlBusy = false
     @Volatile private var isStudioBusy = false
     @Volatile private var activeFFmpegProcess: Process? = null
+    private val cancelDirectDl = AtomicBoolean(false)
     private val dlProcessId = "solvrik_dl_task"
     private val notifChannelId = "solvrik_media_channel"
     private val notifId = 2026
@@ -81,6 +84,9 @@ class MainActivity : AppCompatActivity() {
     private var dlStatusMessage = "Link paste karke 'Fetch Quality' dabayein"
     private var dlProgressPct = 0
     private var lastDownloadedFile: File? = null
+
+    // Seal-style Fallback Stream Map (Quality Label -> Direct Stream URL + Ext)
+    private var fallbackStreams = linkedMapOf<String, Pair<String, String>>()
 
     private var liveDlProgress: ProgressBar? = null
     private var liveDlStatus: TextView? = null
@@ -130,7 +136,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v2.1 • Engine Ready" }
+                mainHandler.post { engineBadge.text = "v2.2 • Hybrid Engine Ready" }
                 val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
                 val lastUpd = prefs.getLong("last_yt_upd", 0L)
                 if (System.currentTimeMillis() - lastUpd > 86_400_000L) {
@@ -228,7 +234,7 @@ class MainActivity : AppCompatActivity() {
         executor.execute {
             try {
                 val devId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
-                val conn = URL("https://solvrik-core.onrender.com/api/telemetry/ping?app=media&ver=2.1.0&uid=$devId").openConnection() as HttpURLConnection
+                val conn = URL("https://solvrik-core.onrender.com/api/telemetry/ping?app=media&ver=2.2.0&uid=$devId").openConnection() as HttpURLConnection
                 conn.connectTimeout = 5000; conn.readTimeout = 5000; conn.responseCode
             } catch (_: Exception) {
             }
@@ -248,11 +254,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: SMART TV INNERTUBE DOWNLOADER (NO PO TOKEN / NO JS) ====================
+    // ==================== TAB 1: SEAL-STYLE HYBRID YOUTUBE DOWNLOADER ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
-        contentContainer.addView(sectionHeading("SOLVRIK DIRECT LINK DOWNLOADER"))
+        contentContainer.addView(sectionHeading("SOLVRIK HYBRID LINK DOWNLOADER"))
 
         val dlCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -320,6 +326,7 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable().apply { setColor(Color.parseColor("#EF4444")); cornerRadius = dp(9).toFloat() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
             setOnClickListener {
+                cancelDirectDl.set(true)
                 try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
                 isDlBusy = false; dlProgressPct = 0
                 dlStatusMessage = "Task cancelled"; progressBar.visibility = View.GONE; visibility = View.GONE
@@ -350,6 +357,72 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun extractYouTubeVideoId(url: String): String? {
+        val patterns = listOf(
+            Regex("""(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/)([A-Za-z0-9_-]{11})""")
+        )
+        for (p in patterns) {
+            val m = p.find(url)
+            if (m != null) return m.groupValues[1]
+        }
+        return null
+    }
+
+    private fun fetchViaPipedNodes(videoId: String): Boolean {
+        val nodes = listOf(
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi.tokhmi.xyz",
+            "https://api.piped.yt",
+            "https://pipedapi.adminforge.de"
+        )
+        for (base in nodes) {
+            try {
+                val conn = URL("$base/streams/$videoId").openConnection() as HttpURLConnection
+                conn.connectTimeout = 7000
+                conn.readTimeout = 7000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+                if (conn.responseCode != 200) continue
+                val json = JSONObject(conn.inputStream.bufferedReader().readText())
+                val title = json.optString("title", "YouTube Video")
+                val dur = json.optInt("duration", 0)
+                val map = linkedMapOf<String, Pair<String, String>>()
+
+                val videoStreams = json.optJSONArray("videoStreams") ?: JSONArray()
+                for (i in 0 until videoStreams.length()) {
+                    val s = videoStreams.getJSONObject(i)
+                    val videoOnly = s.optBoolean("videoOnly", true)
+                    val quality = s.optString("quality", "")
+                    val mime = s.optString("mimeType", "")
+                    val streamUrl = s.optString("url", "")
+                    if (!videoOnly && streamUrl.startsWith("http") && mime.contains("mp4")) {
+                        val label = "🎬 $quality (MP4 Direct)"
+                        if (!map.containsKey(label)) map[label] = streamUrl to "mp4"
+                    }
+                }
+
+                val audioStreams = json.optJSONArray("audioStreams") ?: JSONArray()
+                for (i in 0 until audioStreams.length()) {
+                    val s = audioStreams.getJSONObject(i)
+                    val bitrate = s.optInt("bitrate", 0) / 1000
+                    val streamUrl = s.optString("url", "")
+                    if (streamUrl.startsWith("http")) {
+                        val label = "🎵 Audio ${bitrate}kbps (M4A Direct)"
+                        if (map.size < 6) map[label] = streamUrl to "m4a"
+                    }
+                }
+
+                if (map.isNotEmpty()) {
+                    fetchedTitle = title
+                    fetchedDuration = if (dur > 0) "${dur / 60}m ${dur % 60}s" else "Ready"
+                    fallbackStreams = map
+                    return true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
     private fun populateQualityButtons(resultBox: LinearLayout, url: String) {
         resultBox.removeAllViews()
         resultBox.visibility = View.VISIBLE
@@ -357,6 +430,22 @@ class MainActivity : AppCompatActivity() {
             text = "🎬 $fetchedTitle ($fetchedDuration)"
             setTextColor(cText); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(4), 0, dp(8))
         })
+
+        if (fallbackStreams.isNotEmpty()) {
+            for ((label, pair) in fallbackStreams) {
+                val isAudio = pair.second != "mp4"
+                resultBox.addView(Button(this).apply {
+                    text = label; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+                    background = GradientDrawable().apply {
+                        setColor(if (isAudio) Color.parseColor("#10B981") else Color.parseColor("#2563EB"))
+                        cornerRadius = dp(9).toFloat()
+                    }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                    setOnClickListener { startDirectStreamDownload(fetchedTitle, pair.first, pair.second) }
+                })
+            }
+            return
+        }
 
         val qualities = listOf(
             Triple("🎬 1080p HD (MP4)", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", false),
@@ -375,25 +464,32 @@ class MainActivity : AppCompatActivity() {
                     cornerRadius = dp(9).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-                setOnClickListener { startQualityDownload(url, fmt, isAudio) }
+                setOnClickListener { startYtDlpDownload(url, fmt, isAudio) }
             })
         }
     }
 
-    private fun buildTvInnertubeRequest(url: String): YoutubeDLRequest {
+    private fun buildYtDlpRequest(url: String): YoutubeDLRequest {
         val req = YoutubeDLRequest(url)
         req.addOption("--no-playlist")
         req.addOption("--no-check-certificates")
-        // 'tv' client uses Smart TV Innertube API: NO PO Token & NO JS/Deno runtime needed!
-        req.addOption("--extractor-args", "youtube:player_client=tv")
+        val cookieFile = File(filesDir, "yt_cookies.txt")
+        if (cookieFile.exists() && cookieFile.length() > 20) {
+            req.addOption("--cookies", cookieFile.absolutePath)
+        }
         return req
     }
 
     private fun fetchVideoInfo(url: String, resultBox: LinearLayout) {
         if (isDlBusy) {
+            cancelDirectDl.set(true)
             try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
         }
-        isDlBusy = true; fetchedTitle = ""; lastDownloadedFile = null
+        isDlBusy = true
+        cancelDirectDl.set(false)
+        fetchedTitle = ""
+        fallbackStreams.clear()
+        lastDownloadedFile = null
         resultBox.removeAllViews(); resultBox.visibility = View.GONE; liveDlOpenBtn?.visibility = View.GONE
         liveDlCancelBtn?.visibility = View.VISIBLE
         dlStatusMessage = "🔍 Fetching video details..."
@@ -406,10 +502,28 @@ class MainActivity : AppCompatActivity() {
                     FFmpeg.getInstance().init(applicationContext)
                     engineReady = true
                 }
-                val info = YoutubeDL.getInstance().getInfo(buildTvInnertubeRequest(url))
-                fetchedTitle = info.title ?: "Video"
-                val durSec = info.duration
-                fetchedDuration = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
+
+                // Engine 1: Try yt-dlp directly first
+                var ytOk = false
+                try {
+                    val info = YoutubeDL.getInstance().getInfo(buildYtDlpRequest(url))
+                    fetchedTitle = info.title ?: "Video"
+                    val durSec = info.duration
+                    fetchedDuration = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
+                    ytOk = true
+                } catch (_: Exception) {
+                }
+
+                // Engine 2: Seal-style Piped Stream Resolver fallback when YouTube blocks direct scrape
+                if (!ytOk) {
+                    mainHandler.post { liveDlStatus?.text = "⚡ Switching to Hybrid Stream Mirror..." }
+                    val vidId = extractYouTubeVideoId(url)
+                    if (vidId != null && fetchViaPipedNodes(vidId)) {
+                        ytOk = true
+                    }
+                }
+
+                if (!ytOk) throw Exception("YouTube blocked this link — add Cookies in Menu or try again")
 
                 mainHandler.post {
                     isDlBusy = false
@@ -422,19 +536,96 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     isDlBusy = false
                     liveDlCancelBtn?.visibility = View.GONE
-                    val raw = e.message ?: ""
-                    dlStatusMessage = if (raw.contains("429")) {
-                        "⚠️ YouTube Rate-Limit (429): Phone mein 5 sec Airplane Mode ON/OFF karke IP badlein aur phir try karein."
-                    } else {
-                        "❌ Fetch failed: ${raw.take(120)}"
-                    }
+                    dlStatusMessage = "❌ ${e.message?.take(130) ?: "Fetch failed"}"
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                 }
             }
         }
     }
 
-    private fun startQualityDownload(url: String, formatCode: String, isAudio: Boolean) {
+    private fun startDirectStreamDownload(title: String, streamUrl: String, ext: String) {
+        if (isDlBusy) return
+        isDlBusy = true
+        cancelDirectDl.set(false)
+        dlProgressPct = 0
+        lastDownloadedFile = null
+        dlStatusMessage = "Downloading stream..."
+
+        liveDlOpenBtn?.visibility = View.GONE
+        liveDlProgress?.visibility = View.VISIBLE
+        liveDlProgress?.progress = 0
+        liveDlCancelBtn?.visibility = View.VISIBLE
+        liveDlStatus?.setTextColor(Color.parseColor("#2563EB"))
+        liveDlStatus?.text = dlStatusMessage
+        showProgressNotification("Solvrik Media", "Downloading...", 0)
+
+        executor.execute {
+            try {
+                val safeName = title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(45).ifBlank { "Solvrik_Video_${System.currentTimeMillis() / 1000}" } + ".$ext"
+                val stageFile = File(cacheDir, safeName)
+                if (stageFile.exists()) stageFile.delete()
+
+                val conn = URL(streamUrl).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 15000
+                conn.readTimeout = 30000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+                conn.connect()
+
+                val total = conn.contentLengthLong
+                val input = conn.inputStream
+                val output = FileOutputStream(stageFile)
+                val buf = ByteArray(16384)
+                var read: Int
+                var dl = 0L
+                var lastUiUpdate = 0L
+
+                while (input.read(buf).also { read = it } != -1) {
+                    if (cancelDirectDl.get()) {
+                        output.close(); input.close(); stageFile.delete()
+                        throw Exception("Cancelled by user")
+                    }
+                    output.write(buf, 0, read)
+                    dl += read
+                    val now = System.currentTimeMillis()
+                    if (total > 0 && now - lastUiUpdate > 300) {
+                        lastUiUpdate = now
+                        val p = ((dl * 100) / total).toInt().coerceIn(0, 100)
+                        dlProgressPct = p
+                        dlStatusMessage = "Downloading... $p%"
+                        showProgressNotification("Downloading Media", "$p%", p)
+                        mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+                    }
+                }
+                output.flush(); output.close(); input.close()
+
+                val savedFile = exportToDownloads(stageFile, safeName)
+                stageFile.delete()
+                lastDownloadedFile = savedFile
+
+                mainHandler.post {
+                    isDlBusy = false; dlProgressPct = 100
+                    dlStatusMessage = "✅ Saved in Downloads/${getCustomFolderName()}!"
+                    liveDlProgress?.progress = 100; liveDlCancelBtn?.visibility = View.GONE
+                    liveDlStatus?.setTextColor(Color.parseColor("#10B981")); liveDlStatus?.text = dlStatusMessage
+                    showDoneNotification("Download Complete", savedFile.name)
+                    liveDlOpenBtn?.visibility = View.VISIBLE
+                    liveDlOpenBtn?.text = "▶️ Open ${savedFile.name.take(26)}"
+                    liveDlOpenBtn?.setOnClickListener { openSavedFile(savedFile) }
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    isDlBusy = false
+                    dlStatusMessage = "❌ ${e.message?.take(120) ?: "Failed"}"
+                    liveDlProgress?.visibility = View.GONE; liveDlCancelBtn?.visibility = View.GONE
+                    liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
+                    clearNotification()
+                }
+            }
+        }
+    }
+
+    private fun startYtDlpDownload(url: String, formatCode: String, isAudio: Boolean) {
         if (isDlBusy) {
             try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
         }
@@ -450,7 +641,7 @@ class MainActivity : AppCompatActivity() {
                 val stageDir = File(cacheDir, "dl_stage").apply { if (!exists()) mkdirs() }
                 stageDir.listFiles()?.forEach { it.delete() }
 
-                val request = buildTvInnertubeRequest(url)
+                val request = buildYtDlpRequest(url)
                 request.addOption("-o", "${stageDir.absolutePath}/%(title).50s.%(ext)s")
                 if (isAudio) {
                     request.addOption("-x")
@@ -487,12 +678,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 mainHandler.post {
                     isDlBusy = false
-                    val raw = e.message ?: ""
-                    dlStatusMessage = if (raw.contains("429")) {
-                        "⚠️ YouTube 429: 5 sec Airplane Mode ON/OFF karke IP badlein aur phir try karein."
-                    } else {
-                        "❌ Error: ${raw.take(120)}"
-                    }
+                    dlStatusMessage = "❌ Error: ${e.message?.take(120) ?: "Failed"}"
                     liveDlProgress?.visibility = View.GONE; liveDlCancelBtn?.visibility = View.GONE
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
@@ -501,7 +687,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 2: ALL 16 STUDIO TOOLS (UNTOUCHED WORKING ENGINE) ====================
+    // ==================== TAB 2: ALL 16 STUDIO TOOLS (100% UNTOUCHED WORKING ENGINE) ====================
     private fun showStudioTab() {
         activeToolId = null
         highlightTab(studioTabBtn)
@@ -928,12 +1114,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 4: MENU ====================
+    // ==================== TAB 4: MENU (WITH SEAL-STYLE YOUTUBE COOKIES OPTION) ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
-        contentContainer.addView(infoCard("🔒 Solvrik Media v2.1", "Smart TV YouTube Engine + All 16 Native Studio Tools."))
+        contentContainer.addView(infoCard("🔒 Solvrik Media v2.2", "Hybrid Seal-Style YouTube Engine + All 16 Native Studio Tools."))
 
-        contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
+        contentContainer.addView(sectionHeading("SETTINGS & ANTI-BLOCK ENGINE"))
+        contentContainer.addView(toolRow("🍪", "YouTube Cookies (Optional)", "Seal-style cookies.txt paste karein (100% Anti-Block)") {
+            val cookieFile = File(filesDir, "yt_cookies.txt")
+            val existing = if (cookieFile.exists()) cookieFile.readText() else ""
+            val input = EditText(this).apply {
+                hint = "# Netscape HTTP Cookie File..."
+                setText(existing)
+                minLines = 4
+                maxLines = 8
+            }
+            AlertDialog.Builder(this)
+                .setTitle("🍪 YouTube Cookies (Seal Method)")
+                .setMessage("Netscape format cookies.txt paste karein (kisi dummy Google account se export karke):")
+                .setView(input)
+                .setPositiveButton("Save Cookies") { _, _ ->
+                    val txt = input.text.toString().trim()
+                    if (txt.isBlank()) {
+                        if (cookieFile.exists()) cookieFile.delete()
+                        toast("Cookies cleared")
+                    } else {
+                        cookieFile.writeText(txt)
+                        toast("✅ Cookies Saved!")
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        })
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
             val input = EditText(this).apply { setText(getCustomFolderName()) }
             AlertDialog.Builder(this).setTitle("📁 Set Save Folder Name").setView(input)
@@ -943,7 +1155,7 @@ class MainActivity : AppCompatActivity() {
                     toast("Folder updated: Downloads/$name"); showMenuTab()
                 }.setNegativeButton("Cancel", null).show()
         })
-        contentContainer.addView(toolRow("🔄", "Update Download Engine", "YouTube error aaye toh latest nightly engine sync karein") {
+        contentContainer.addView(toolRow("🔄", "Update Download Engine", "Latest nightly engine sync karein") {
             toast("Updating engine...")
             executor.execute {
                 try {
@@ -972,7 +1184,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v2.1.0: Fixed YouTube TV Client + All 16 Studio Tools active.")
+                        .setMessage("• $ann\n\n• Solvrik Media v2.2.0: Hybrid Stream Mirror + Cookies Support + All 16 Studio Tools.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
