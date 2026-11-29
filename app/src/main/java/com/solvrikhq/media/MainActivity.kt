@@ -124,7 +124,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v1.4.2 • Engine Ready" }
+                mainHandler.post { engineBadge.text = "v1.4.3 • Engine Ready" }
             } catch (_: Exception) {
                 engineReady = false
                 mainHandler.post { engineBadge.text = "Engine Init Failed" }
@@ -222,7 +222,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: YOUTUBE & REELS DOWNLOADER ====================
+    // ==================== TAB 1: 3-LAYER FALLBACK YOUTUBE DOWNLOADER ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
@@ -333,10 +333,10 @@ class MainActivity : AppCompatActivity() {
         })
 
         val qualities = listOf(
-            Triple("🎬 1080p HD (MP4)", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best", false),
-            Triple("🎬 720p HD (MP4)", "best[height<=720][ext=mp4]/best[height<=720]/best", false),
-            Triple("🎬 480p SD (MP4)", "best[height<=480][ext=mp4]/best[height<=480]/best", false),
-            Triple("🎬 360p Fast (MP4)", "best[height<=360][ext=mp4]/best[height<=360]/best", false),
+            Triple("🎬 1080p HD (MP4)", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", false),
+            Triple("🎬 720p HD (MP4)", "best[height<=720]/bestvideo[height<=720]+bestaudio/best", false),
+            Triple("🎬 480p SD (MP4)", "best[height<=480]/best", false),
+            Triple("🎬 360p Fast (MP4)", "best[height<=360]/best", false),
             Triple("🎵 Best Audio (MP3)", "mp3", true),
             Triple("🎧 Best Audio (M4A)", "m4a", true)
         )
@@ -354,6 +354,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildBaseRequest(url: String, clientMode: Int): YoutubeDLRequest {
+        val req = YoutubeDLRequest(url)
+        req.addOption("--no-playlist")
+        req.addOption("--no-check-certificates")
+        req.addOption("--geo-bypass")
+        req.addOption("--user-agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+        if (clientMode == 1) {
+            req.addOption("--extractor-args", "youtube:player_client=tv_embedded,mweb")
+        }
+        return req
+    }
+
     private fun fetchVideoInfo(url: String, resultBox: LinearLayout) {
         if (isBusy) { toast("Ek task pehle se chal raha hai — Cancel button use karein"); return }
         isBusy = true; fetchedTitle = ""; lastDownloadedFile = null
@@ -368,11 +380,11 @@ class MainActivity : AppCompatActivity() {
                     FFmpeg.getInstance().init(applicationContext)
                     engineReady = true
                 }
-                val infoReq = YoutubeDLRequest(url)
-                infoReq.addOption("--no-playlist")
-                infoReq.addOption("--no-check-certificates")
-                infoReq.addOption("--extractor-args", "youtube:player_client=android,ios")
-                val info = YoutubeDL.getInstance().getInfo(infoReq)
+                val info = try {
+                    YoutubeDL.getInstance().getInfo(buildBaseRequest(url, 1))
+                } catch (_: Exception) {
+                    YoutubeDL.getInstance().getInfo(buildBaseRequest(url, 2))
+                }
                 fetchedTitle = info.title ?: "Video"
                 val durSec = info.duration
                 fetchedDuration = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
@@ -386,7 +398,12 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 mainHandler.post {
                     isBusy = false
-                    dlStatusMessage = "❌ Fetch failed: ${e.message?.take(120) ?: "Try Update Engine in Menu"}"
+                    val raw = e.message ?: ""
+                    dlStatusMessage = if (raw.contains("429")) {
+                        "⚠️ YouTube HTTP 429 (Too Many Requests): Phone mein 5 sec Airplane Mode ON/OFF karke IP refresh karein, ya Menu → Update Engine dabayein."
+                    } else {
+                        "❌ Fetch failed: ${raw.take(120)}"
+                    }
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                 }
             }
@@ -407,24 +424,28 @@ class MainActivity : AppCompatActivity() {
                 val outDir = getOutputDir()
                 val beforeFiles = outDir.listFiles()?.map { it.name }?.toSet() ?: emptySet()
 
-                val request = YoutubeDLRequest(url)
-                request.addOption("--no-playlist")
-                request.addOption("--no-check-certificates")
-                request.addOption("--extractor-args", "youtube:player_client=android,ios")
-                request.addOption("-o", "${outDir.absolutePath}/%(title).50s.%(ext)s")
-                if (isAudio) {
-                    request.addOption("-x")
-                    request.addOption("--audio-format", formatCode)
-                } else {
-                    request.addOption("-f", formatCode)
-                    request.addOption("--merge-output-format", "mp4")
+                fun runAttempt(mode: Int) {
+                    val request = buildBaseRequest(url, mode)
+                    request.addOption("-o", "${outDir.absolutePath}/%(title).50s.%(ext)s")
+                    if (isAudio) {
+                        request.addOption("-x")
+                        request.addOption("--audio-format", formatCode)
+                    } else {
+                        request.addOption("-f", formatCode)
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                    YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
+                        val p = progress.toInt().coerceIn(0, 100)
+                        dlProgressPct = p; dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
+                        showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
+                        mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+                    }
                 }
 
-                YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
-                    val p = progress.toInt().coerceIn(0, 100)
-                    dlProgressPct = p; dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
-                    showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
-                    mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+                try {
+                    runAttempt(1)
+                } catch (_: Exception) {
+                    runAttempt(2)
                 }
 
                 val newFile = outDir.listFiles()?.firstOrNull { it.name !in beforeFiles }
@@ -448,7 +469,12 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 mainHandler.post {
                     isBusy = false; isDownloadingNow = false
-                    dlStatusMessage = "❌ Error: ${e.message?.take(120) ?: "Failed"}"
+                    val raw = e.message ?: ""
+                    dlStatusMessage = if (raw.contains("429")) {
+                        "⚠️ YouTube HTTP 429: 5 sec Airplane Mode ON/OFF karke IP refresh karein aur phir try karein."
+                    } else {
+                        "❌ Error: ${raw.take(120)}"
+                    }
                     liveDlProgress?.visibility = View.GONE; liveDlCancelBtn?.visibility = View.GONE
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
@@ -802,7 +828,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== TAB 4: MENU ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
-        contentContainer.addView(infoCard("🔒 Solvrik Media v1.4.2", "2-Column Mini-App Studio • No-JS YouTube Engine • Custom Folder."))
+        contentContainer.addView(infoCard("🔒 Solvrik Media v1.4.3", "2-Column Mini-App Studio • 3-Layer YouTube Engine • Custom Folder."))
 
         contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
@@ -843,7 +869,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v1.4.2: All 16 Studio Tools + YouTube Downloader active.")
+                        .setMessage("• $ann\n\n• Solvrik Media v1.4.3: 3-Layer YouTube Engine + All 16 Studio Tools active.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
