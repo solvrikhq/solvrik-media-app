@@ -20,9 +20,9 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -52,7 +52,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
@@ -68,6 +70,8 @@ class MainActivity : AppCompatActivity() {
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val currentMediaVersionCode = 13
+    private val storeJsonUrl = "https://solvrikhq.github.io/store.json"
     private var engineReady = false
     @Volatile private var isDlBusy = false
     @Volatile private var isStudioBusy = false
@@ -77,16 +81,19 @@ class MainActivity : AppCompatActivity() {
     private val notifChannelId = "solvrik_media_channel"
     private val notifId = 2026
 
-    // Persistent Downloader State
+    // Rich Media Metadata State
     private var savedUrlInput = ""
     private var fetchedTitle = ""
+    private var fetchedChannel = ""
     private var fetchedDuration = ""
+    private var fetchedTypeBadge = "🎬 Video"
     private var dlStatusMessage = "Link paste karke 'Fetch Quality' dabayein"
     private var dlProgressPct = 0
     private var lastDownloadedFile: File? = null
 
-    // Seal-style Fallback Stream Map (Quality Label -> Direct Stream URL + Ext)
-    private var fallbackStreams = linkedMapOf<String, Pair<String, String>>()
+    // Quality Label -> Triple(StreamOrFormat, Ext, SizeLabel)
+    private var resolvedStreams = linkedMapOf<String, Triple<String, String, String>>()
+    private var isDirectStreamMode = false
 
     private var liveDlProgress: ProgressBar? = null
     private var liveDlStatus: TextView? = null
@@ -129,14 +136,14 @@ class MainActivity : AppCompatActivity() {
         applySystemColors()
         setupNotificationChannel()
         requestNotificationPermissionIfNeeded()
-        sendAnonymousPing()
+        checkAppSelfUpdatePopup()
 
         executor.execute {
             try {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v2.2 • Hybrid Engine Ready" }
+                mainHandler.post { engineBadge.text = "v2.3 • Fast Hybrid Ready" }
                 val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
                 val lastUpd = prefs.getLong("last_yt_upd", 0L)
                 if (System.currentTimeMillis() - lastUpd > 86_400_000L) {
@@ -230,12 +237,35 @@ class MainActivity : AppCompatActivity() {
         showDownloaderTab()
     }
 
-    private fun sendAnonymousPing() {
+    private fun checkAppSelfUpdatePopup() {
         executor.execute {
             try {
-                val devId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
-                val conn = URL("https://solvrik-core.onrender.com/api/telemetry/ping?app=media&ver=2.2.0&uid=$devId").openConnection() as HttpURLConnection
-                conn.connectTimeout = 5000; conn.readTimeout = 5000; conn.responseCode
+                val conn = URL("$storeJsonUrl?t=${System.currentTimeMillis()}").openConnection() as HttpURLConnection
+                conn.connectTimeout = 6000; conn.readTimeout = 6000
+                val json = JSONObject(conn.inputStream.bufferedReader().readText())
+                val apps = json.optJSONArray("apps") ?: return@execute
+                for (i in 0 until apps.length()) {
+                    val app = apps.getJSONObject(i)
+                    if (app.optString("packageName") == packageName) {
+                        val remoteCode = app.optInt("versionCode", currentMediaVersionCode)
+                        val remoteVer = app.optString("versionName", "2.3.0")
+                        val apkUrl = app.optString("apkUrl", "")
+                        if (remoteCode > currentMediaVersionCode && apkUrl.isNotBlank()) {
+                            mainHandler.post {
+                                AlertDialog.Builder(this)
+                                    .setTitle("🚀 Solvrik Media Update (v$remoteVer)")
+                                    .setMessage("Solvrik Media ka naya update (v$remoteVer) aa gaya hai! Direct update karne ke liye neeche button dabayein.")
+                                    .setPositiveButton("⬇️ Update Now") { _, _ ->
+                                        startDirectStreamDownload("Solvrik-Media-v$remoteVer", apkUrl, "apk")
+                                        toast("Downloading Solvrik Media v$remoteVer...")
+                                    }
+                                    .setNegativeButton("Later", null)
+                                    .show()
+                            }
+                        }
+                        break
+                    }
+                }
             } catch (_: Exception) {
             }
         }
@@ -254,11 +284,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: SEAL-STYLE HYBRID YOUTUBE DOWNLOADER ====================
+    // ==================== TAB 1: FAST PARALLEL DOWNLOADER WITH FULL DETAILS ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
-        contentContainer.addView(sectionHeading("SOLVRIK HYBRID LINK DOWNLOADER"))
+        contentContainer.addView(sectionHeading("SOLVRIK FAST MEDIA SAVER"))
 
         val dlCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -268,7 +298,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         dlCard.addView(TextView(this).apply {
-            text = "YouTube, Shorts, Reels & Video Saver"
+            text = "YouTube, Shorts, Reels & Music Saver"
             setTextColor(cText); textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD
         })
         dlCard.addView(TextView(this).apply {
@@ -299,9 +329,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val fetchBtn = Button(this).apply {
-            text = "🔍 Fetch Quality"; setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            text = "⚡ Fetch Details & Size"; setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
             background = GradientDrawable().apply { setColor(Color.parseColor("#2563EB")); cornerRadius = dp(10).toFloat() }
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f).apply { marginStart = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f).apply { marginStart = dp(6) }
         }
         topBtns.addView(pasteBtn); topBtns.addView(fetchBtn); dlCard.addView(topBtns)
 
@@ -358,67 +388,90 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun extractYouTubeVideoId(url: String): String? {
-        val patterns = listOf(
-            Regex("""(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/)([A-Za-z0-9_-]{11})""")
-        )
-        for (p in patterns) {
-            val m = p.find(url)
-            if (m != null) return m.groupValues[1]
-        }
-        return null
+        val m = Regex("""(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/)([A-Za-z0-9_-]{11})""").find(url)
+        return m?.groupValues?.get(1)
     }
 
-    private fun fetchViaPipedNodes(videoId: String): Boolean {
+    private fun formatBytes(bytes: Long): String {
+        if (bytes <= 0) return "Auto MB"
+        val mb = bytes / (1024.0 * 1024.0)
+        return String.format("~%.1f MB", mb)
+    }
+
+    // Parallel race across Piped mirror nodes for ultra-fast metadata + size lookup
+    private fun fetchViaParallelMirrors(videoId: String): Boolean {
         val nodes = listOf(
             "https://pipedapi.kavin.rocks",
             "https://pipedapi.tokhmi.xyz",
             "https://api.piped.yt",
             "https://pipedapi.adminforge.de"
         )
-        for (base in nodes) {
-            try {
-                val conn = URL("$base/streams/$videoId").openConnection() as HttpURLConnection
-                conn.connectTimeout = 7000
-                conn.readTimeout = 7000
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-                if (conn.responseCode != 200) continue
-                val json = JSONObject(conn.inputStream.bufferedReader().readText())
-                val title = json.optString("title", "YouTube Video")
-                val dur = json.optInt("duration", 0)
-                val map = linkedMapOf<String, Pair<String, String>>()
-
-                val videoStreams = json.optJSONArray("videoStreams") ?: JSONArray()
-                for (i in 0 until videoStreams.length()) {
-                    val s = videoStreams.getJSONObject(i)
-                    val videoOnly = s.optBoolean("videoOnly", true)
-                    val quality = s.optString("quality", "")
-                    val mime = s.optString("mimeType", "")
-                    val streamUrl = s.optString("url", "")
-                    if (!videoOnly && streamUrl.startsWith("http") && mime.contains("mp4")) {
-                        val label = "🎬 $quality (MP4 Direct)"
-                        if (!map.containsKey(label)) map[label] = streamUrl to "mp4"
+        val pool = Executors.newFixedThreadPool(nodes.size)
+        try {
+            val tasks = nodes.map { base ->
+                Callable<JSONObject?> {
+                    try {
+                        val conn = URL("$base/streams/$videoId").openConnection() as HttpURLConnection
+                        conn.connectTimeout = 4500
+                        conn.readTimeout = 4500
+                        conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+                        if (conn.responseCode == 200) JSONObject(conn.inputStream.bufferedReader().readText()) else null
+                    } catch (_: Exception) {
+                        null
                     }
                 }
-
-                val audioStreams = json.optJSONArray("audioStreams") ?: JSONArray()
-                for (i in 0 until audioStreams.length()) {
-                    val s = audioStreams.getJSONObject(i)
-                    val bitrate = s.optInt("bitrate", 0) / 1000
-                    val streamUrl = s.optString("url", "")
-                    if (streamUrl.startsWith("http")) {
-                        val label = "🎵 Audio ${bitrate}kbps (M4A Direct)"
-                        if (map.size < 6) map[label] = streamUrl to "m4a"
-                    }
-                }
-
-                if (map.isNotEmpty()) {
-                    fetchedTitle = title
-                    fetchedDuration = if (dur > 0) "${dur / 60}m ${dur % 60}s" else "Ready"
-                    fallbackStreams = map
-                    return true
-                }
-            } catch (_: Exception) {
             }
+            val futures = pool.invokeAll(tasks, 5500, TimeUnit.MILLISECONDS)
+            for (f in futures) {
+                val json = try { if (!f.isCancelled) f.get() else null } catch (_: Exception) { null }
+                if (json != null && json.has("title")) {
+                    val title = json.optString("title", "YouTube Media")
+                    val uploader = json.optString("uploader", "YouTube")
+                    val dur = json.optInt("duration", 0)
+                    val category = json.optString("category", "")
+                    val isMusic = category.equals("Music", true) || title.contains("song", true) || title.contains("audio", true) || title.contains("remix", true)
+
+                    val map = linkedMapOf<String, Triple<String, String, String>>()
+                    val videoStreams = json.optJSONArray("videoStreams") ?: JSONArray()
+                    for (i in 0 until videoStreams.length()) {
+                        val s = videoStreams.getJSONObject(i)
+                        if (!s.optBoolean("videoOnly", true) && s.optString("mimeType").contains("mp4")) {
+                            val quality = s.optString("quality", "HD")
+                            val url = s.optString("url", "")
+                            val sz = formatBytes(s.optLong("contentLength", 0L))
+                            if (url.startsWith("http")) {
+                                val label = "🎬 $quality MP4 • $sz"
+                                if (!map.containsKey(label)) map[label] = Triple(url, "mp4", sz)
+                            }
+                        }
+                    }
+
+                    val audioStreams = json.optJSONArray("audioStreams") ?: JSONArray()
+                    for (i in 0 until audioStreams.length()) {
+                        val s = audioStreams.getJSONObject(i)
+                        val br = s.optInt("bitrate", 128000) / 1000
+                        val url = s.optString("url", "")
+                        val sz = formatBytes(s.optLong("contentLength", 0L))
+                        if (url.startsWith("http") && map.size < 6) {
+                            val label = "🎵 Music / Audio ${br}kbps • $sz"
+                            if (!map.containsKey(label)) map[label] = Triple(url, "m4a", sz)
+                        }
+                    }
+
+                    if (map.isNotEmpty()) {
+                        fetchedTitle = title
+                        fetchedChannel = uploader
+                        fetchedDuration = if (dur > 0) "${dur / 60}m ${dur % 60}s" else "Live/Ready"
+                        fetchedTypeBadge = if (isMusic) "🎵 Music / Song" else "🎬 Video"
+                        resolvedStreams = map
+                        isDirectStreamMode = true
+                        return true
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            pool.shutdownNow()
         }
         return false
     }
@@ -426,37 +479,32 @@ class MainActivity : AppCompatActivity() {
     private fun populateQualityButtons(resultBox: LinearLayout, url: String) {
         resultBox.removeAllViews()
         resultBox.visibility = View.VISIBLE
-        resultBox.addView(TextView(this).apply {
-            text = "🎬 $fetchedTitle ($fetchedDuration)"
-            setTextColor(cText); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(4), 0, dp(8))
-        })
 
-        if (fallbackStreams.isNotEmpty()) {
-            for ((label, pair) in fallbackStreams) {
-                val isAudio = pair.second != "mp4"
-                resultBox.addView(Button(this).apply {
-                    text = label; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
-                    background = GradientDrawable().apply {
-                        setColor(if (isAudio) Color.parseColor("#10B981") else Color.parseColor("#2563EB"))
-                        cornerRadius = dp(9).toFloat()
-                    }
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-                    setOnClickListener { startDirectStreamDownload(fetchedTitle, pair.first, pair.second) }
-                })
-            }
-            return
+        // Rich Metadata Summary Card
+        val infoBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(cInput, cStroke)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
         }
+        infoBox.addView(TextView(this).apply {
+            text = "$fetchedTypeBadge  •  ⏱️ $fetchedDuration"
+            setTextColor(Color.parseColor("#10B981")); textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD
+        })
+        infoBox.addView(TextView(this).apply {
+            text = fetchedTitle
+            setTextColor(cText); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(3), 0, dp(2))
+        })
+        if (fetchedChannel.isNotBlank()) {
+            infoBox.addView(TextView(this).apply {
+                text = "📺 Channel: $fetchedChannel"
+                setTextColor(cMuted); textSize = 11.5f
+            })
+        }
+        resultBox.addView(infoBox)
 
-        val qualities = listOf(
-            Triple("🎬 1080p HD (MP4)", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", false),
-            Triple("🎬 720p HD (MP4)", "best[height<=720]/bestvideo[height<=720]+bestaudio/best", false),
-            Triple("🎬 480p SD (MP4)", "best[height<=480]/best", false),
-            Triple("🎬 360p Fast (MP4)", "best[height<=360]/best", false),
-            Triple("🎵 Best Audio (M4A)", "m4a", true),
-            Triple("🎧 Best Audio (OPUS)", "opus", true)
-        )
-
-        for ((label, fmt, isAudio) in qualities) {
+        for ((label, triple) in resolvedStreams) {
+            val isAudio = triple.second == "m4a" || triple.second == "opus"
             resultBox.addView(Button(this).apply {
                 text = label; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
                 background = GradientDrawable().apply {
@@ -464,7 +512,13 @@ class MainActivity : AppCompatActivity() {
                     cornerRadius = dp(9).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-                setOnClickListener { startYtDlpDownload(url, fmt, isAudio) }
+                setOnClickListener {
+                    if (isDirectStreamMode) {
+                        startDirectStreamDownload(fetchedTitle, triple.first, triple.second)
+                    } else {
+                        startYtDlpDownload(url, triple.first, isAudio)
+                    }
+                }
             })
         }
     }
@@ -488,47 +542,53 @@ class MainActivity : AppCompatActivity() {
         isDlBusy = true
         cancelDirectDl.set(false)
         fetchedTitle = ""
-        fallbackStreams.clear()
+        resolvedStreams.clear()
+        isDirectStreamMode = false
         lastDownloadedFile = null
         resultBox.removeAllViews(); resultBox.visibility = View.GONE; liveDlOpenBtn?.visibility = View.GONE
         liveDlCancelBtn?.visibility = View.VISIBLE
-        dlStatusMessage = "🔍 Fetching video details..."
+        dlStatusMessage = "⚡ Fetching title, duration & file sizes..."
         liveDlStatus?.setTextColor(Color.parseColor("#2563EB")); liveDlStatus?.text = dlStatusMessage
 
         executor.execute {
             try {
-                if (!engineReady) {
-                    YoutubeDL.getInstance().init(applicationContext)
-                    FFmpeg.getInstance().init(applicationContext)
-                    engineReady = true
-                }
+                val vidId = extractYouTubeVideoId(url)
+                // Fast parallel mirror lookup first for YouTube links (gives exact MB size & channel in ~1-2s!)
+                var ok = (vidId != null && fetchViaParallelMirrors(vidId))
 
-                // Engine 1: Try yt-dlp directly first
-                var ytOk = false
-                try {
+                // Fallback to native yt-dlp for Instagram Reels, Facebook, X, or if mirror busy
+                if (!ok) {
+                    if (!engineReady) {
+                        YoutubeDL.getInstance().init(applicationContext)
+                        FFmpeg.getInstance().init(applicationContext)
+                        engineReady = true
+                    }
                     val info = YoutubeDL.getInstance().getInfo(buildYtDlpRequest(url))
-                    fetchedTitle = info.title ?: "Video"
+                    fetchedTitle = info.title ?: "Media File"
+                    fetchedChannel = info.uploader ?: "Direct Link"
                     val durSec = info.duration
                     fetchedDuration = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
-                    ytOk = true
-                } catch (_: Exception) {
+                    fetchedTypeBadge = if (fetchedTitle.contains("song", true) || fetchedTitle.contains("audio", true)) "🎵 Music / Audio" else "🎬 Video"
+
+                    val estMin = (durSec.coerceAtLeast(30)) / 60.0
+                    val map = linkedMapOf<String, Triple<String, String, String>>()
+                    map["🎬 1080p Full HD (MP4) • ~${String.format("%.1f", estMin * 12)} MB"] = Triple("bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", "mp4", "")
+                    map["🎬 720p HD (MP4) • ~${String.format("%.1f", estMin * 6.5)} MB"] = Triple("best[height<=720]/bestvideo[height<=720]+bestaudio/best", "mp4", "")
+                    map["🎬 480p SD (MP4) • ~${String.format("%.1f", estMin * 3.5)} MB"] = Triple("best[height<=480]/best", "mp4", "")
+                    map["🎬 360p Fast (MP4) • ~${String.format("%.1f", estMin * 2.0)} MB"] = Triple("best[height<=360]/best", "mp4", "")
+                    map["🎵 Music / Audio (M4A) • ~${String.format("%.1f", estMin * 1.1)} MB"] = Triple("m4a", "m4a", "")
+                    map["🎧 Music / Audio (OPUS) • ~${String.format("%.1f", estMin * 0.9)} MB"] = Triple("opus", "opus", "")
+                    resolvedStreams = map
+                    isDirectStreamMode = false
+                    ok = true
                 }
 
-                // Engine 2: Seal-style Piped Stream Resolver fallback when YouTube blocks direct scrape
-                if (!ytOk) {
-                    mainHandler.post { liveDlStatus?.text = "⚡ Switching to Hybrid Stream Mirror..." }
-                    val vidId = extractYouTubeVideoId(url)
-                    if (vidId != null && fetchViaPipedNodes(vidId)) {
-                        ytOk = true
-                    }
-                }
-
-                if (!ytOk) throw Exception("YouTube blocked this link — add Cookies in Menu or try again")
+                if (!ok) throw Exception("Unable to fetch link details")
 
                 mainHandler.post {
                     isDlBusy = false
                     liveDlCancelBtn?.visibility = View.GONE
-                    dlStatusMessage = "✅ Found! Neeche se quality choose karein:"
+                    dlStatusMessage = "✅ Ready! Neeche se quality & size choose karein:"
                     liveDlStatus?.setTextColor(Color.parseColor("#10B981")); liveDlStatus?.text = dlStatusMessage
                     populateQualityButtons(resultBox, url)
                 }
@@ -549,7 +609,7 @@ class MainActivity : AppCompatActivity() {
         cancelDirectDl.set(false)
         dlProgressPct = 0
         lastDownloadedFile = null
-        dlStatusMessage = "Downloading stream..."
+        dlStatusMessage = "Connecting high-speed stream..."
 
         liveDlOpenBtn?.visibility = View.GONE
         liveDlProgress?.visibility = View.VISIBLE
@@ -560,8 +620,12 @@ class MainActivity : AppCompatActivity() {
         showProgressNotification("Solvrik Media", "Downloading...", 0)
 
         executor.execute {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SolvrikMedia::DlWakeLock").apply {
+                acquire(20 * 60 * 1000L)
+            }
             try {
-                val safeName = title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(45).ifBlank { "Solvrik_Video_${System.currentTimeMillis() / 1000}" } + ".$ext"
+                val safeName = title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(45).ifBlank { "Solvrik_Media_${System.currentTimeMillis() / 1000}" } + ".$ext"
                 val stageFile = File(cacheDir, safeName)
                 if (stageFile.exists()) stageFile.delete()
 
@@ -575,7 +639,7 @@ class MainActivity : AppCompatActivity() {
                 val total = conn.contentLengthLong
                 val input = conn.inputStream
                 val output = FileOutputStream(stageFile)
-                val buf = ByteArray(16384)
+                val buf = ByteArray(32768)
                 var read: Int
                 var dl = 0L
                 var lastUiUpdate = 0L
@@ -588,16 +652,26 @@ class MainActivity : AppCompatActivity() {
                     output.write(buf, 0, read)
                     dl += read
                     val now = System.currentTimeMillis()
-                    if (total > 0 && now - lastUiUpdate > 300) {
+                    if (total > 0 && now - lastUiUpdate > 250) {
                         lastUiUpdate = now
                         val p = ((dl * 100) / total).toInt().coerceIn(0, 100)
+                        val mbDone = String.format("%.1f", dl / (1024.0 * 1024.0))
+                        val mbTotal = String.format("%.1f", total / (1024.0 * 1024.0))
                         dlProgressPct = p
-                        dlStatusMessage = "Downloading... $p%"
-                        showProgressNotification("Downloading Media", "$p%", p)
+                        dlStatusMessage = "Downloading... $p% ($mbDone / $mbTotal MB)"
+                        showProgressNotification("Downloading Media", "$p% ($mbDone / $mbTotal MB)", p)
                         mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
                     }
                 }
                 output.flush(); output.close(); input.close()
+
+                if (ext == "apk") {
+                    mainHandler.post {
+                        isDlBusy = false; liveDlProgress?.progress = 100; liveDlCancelBtn?.visibility = View.GONE
+                        clearNotification(); openSavedFile(stageFile)
+                    }
+                    return@execute
+                }
 
                 val savedFile = exportToDownloads(stageFile, safeName)
                 stageFile.delete()
@@ -621,6 +695,8 @@ class MainActivity : AppCompatActivity() {
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
                 }
+            } finally {
+                if (wakeLock.isHeld) wakeLock.release()
             }
         }
     }
@@ -637,6 +713,10 @@ class MainActivity : AppCompatActivity() {
         showProgressNotification("Solvrik Media", "Starting download...", 0)
 
         executor.execute {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SolvrikMedia::YtWakeLock").apply {
+                acquire(20 * 60 * 1000L)
+            }
             try {
                 val stageDir = File(cacheDir, "dl_stage").apply { if (!exists()) mkdirs() }
                 stageDir.listFiles()?.forEach { it.delete() }
@@ -683,11 +763,13 @@ class MainActivity : AppCompatActivity() {
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
                 }
+            } finally {
+                if (wakeLock.isHeld) wakeLock.release()
             }
         }
     }
 
-    // ==================== TAB 2: ALL 16 STUDIO TOOLS (100% UNTOUCHED WORKING ENGINE) ====================
+    // ==================== TAB 2: ALL 16 STUDIO TOOLS (WORKING ENGINE) ====================
     private fun showStudioTab() {
         activeToolId = null
         highlightTab(studioTabBtn)
@@ -1114,38 +1196,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 4: MENU (WITH SEAL-STYLE YOUTUBE COOKIES OPTION) ====================
+    // ==================== TAB 4: MENU WITH SOLVRIK STORE + ALL ECOSYSTEM APPS ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
-        contentContainer.addView(infoCard("🔒 Solvrik Media v2.2", "Hybrid Seal-Style YouTube Engine + All 16 Native Studio Tools."))
 
-        contentContainer.addView(sectionHeading("SETTINGS & ANTI-BLOCK ENGINE"))
-        contentContainer.addView(toolRow("🍪", "YouTube Cookies (Optional)", "Seal-style cookies.txt paste karein (100% Anti-Block)") {
-            val cookieFile = File(filesDir, "yt_cookies.txt")
-            val existing = if (cookieFile.exists()) cookieFile.readText() else ""
-            val input = EditText(this).apply {
-                hint = "# Netscape HTTP Cookie File..."
-                setText(existing)
-                minLines = 4
-                maxLines = 8
+        contentContainer.addView(sectionHeading("SOLVRIK STORE (OFFICIAL HUB)"))
+        val storeInstalled = try { packageManager.getPackageInfo("com.solvrikhq.store", 0); true } catch (_: Exception) { false }
+        contentContainer.addView(menuAppBox(
+            icon = "🏪",
+            title = "Solvrik Store",
+            sub = if (storeInstalled) "Installed • Official App Hub & Auto-Updates" else "Install Official Hub for all Solvrik Apps & Updates",
+            btnText = if (storeInstalled) "▶️ Open Solvrik Store" else "⬇️ Download Solvrik Store APK",
+            btnColor = "#2563EB"
+        ) {
+            val launch = packageManager.getLaunchIntentForPackage("com.solvrikhq.store")
+            if (launch != null) {
+                startActivity(launch)
+            } else {
+                startDirectStreamDownload("Solvrik-Store", "https://github.com/solvrikhq/solvrik-app/releases/latest/download/Solvrik-Store.apk", "apk")
+                toast("Downloading Solvrik Store APK...")
             }
-            AlertDialog.Builder(this)
-                .setTitle("🍪 YouTube Cookies (Seal Method)")
-                .setMessage("Netscape format cookies.txt paste karein (kisi dummy Google account se export karke):")
-                .setView(input)
-                .setPositiveButton("Save Cookies") { _, _ ->
-                    val txt = input.text.toString().trim()
-                    if (txt.isBlank()) {
-                        if (cookieFile.exists()) cookieFile.delete()
-                        toast("Cookies cleared")
-                    } else {
-                        cookieFile.writeText(txt)
-                        toast("✅ Cookies Saved!")
-                    }
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
         })
+
+        contentContainer.addView(sectionHeading("MORE SOLVRIK APPS"))
+        contentContainer.addView(menuAppBox(
+            icon = "🧰",
+            title = "Solvrik ToolBox",
+            sub = "165+ Student, PDF & Photo Utilities • APK Coming Soon",
+            btnText = "⏳ Coming Soon (Use Web / Bot)",
+            btnColor = "#D97706"
+        ) { openUrl("https://solvrikhq.github.io/studio.html") })
+
+        contentContainer.addView(menuAppBox(
+            icon = "📚",
+            title = "Solvrik Notes",
+            sub = "All-India Boards, JEE & NEET Study Hub • APK Coming Soon",
+            btnText = "⏳ Coming Soon (Open Notes Bot)",
+            btnColor = "#D97706"
+        ) { openTelegram("SolvrikNotesBot") })
+
+        contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
             val input = EditText(this).apply { setText(getCustomFolderName()) }
             AlertDialog.Builder(this).setTitle("📁 Set Save Folder Name").setView(input)
@@ -1173,18 +1263,44 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(toolRow("🌐", "Solvrik Web", "solvrikhq.github.io") { openUrl("https://solvrikhq.github.io/") })
     }
 
+    private fun menuAppBox(icon: String, title: String, sub: String, btnText: String, btnColor: String, onClick: () -> Unit): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(cCard, cStroke)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+
+            val top = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            top.addView(TextView(this@MainActivity).apply { text = icon; textSize = 22f; layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); gravity = Gravity.CENTER })
+            val col = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(10) }
+            }
+            col.addView(TextView(this@MainActivity).apply { text = title; setTextColor(cText); textSize = 14.5f; typeface = Typeface.DEFAULT_BOLD })
+            col.addView(TextView(this@MainActivity).apply { text = sub; setTextColor(cMuted); textSize = 11.5f })
+            top.addView(col)
+            addView(top)
+
+            addView(Button(this@MainActivity).apply {
+                text = btnText; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+                background = GradientDrawable().apply { setColor(Color.parseColor(btnColor)); cornerRadius = dp(9).toFloat() }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+                setOnClickListener { onClick() }
+            })
+        }
+    }
+
     private fun showNotificationsDialog() {
         toast("Checking updates...")
         executor.execute {
             try {
-                val conn = URL("https://solvrikhq.github.io/store.json?t=${System.currentTimeMillis()}").openConnection() as HttpURLConnection
+                val conn = URL("$storeJsonUrl?t=${System.currentTimeMillis()}").openConnection() as HttpURLConnection
                 conn.connectTimeout = 6000
                 val json = JSONObject(conn.inputStream.bufferedReader().readText())
                 val ann = json.optString("announcement", "Sabhi tools up-to-date hain!")
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v2.2.0: Hybrid Stream Mirror + Cookies Support + All 16 Studio Tools.")
+                        .setMessage("• $ann\n\n• Solvrik Media v2.3.0: Fast Mirror Lookup + File Size & Duration Preview + Auto-Update Popup.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
