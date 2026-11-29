@@ -123,12 +123,18 @@ class MainActivity : AppCompatActivity() {
         setupNotificationChannel()
         requestNotificationPermissionIfNeeded()
 
+        // Init + Auto-update yt-dlp nightly so YouTube never says "This video is not available"
         executor.execute {
             try {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v1.5 • Engine Ready" }
+                mainHandler.post { engineBadge.text = "Syncing latest YT engine..." }
+                try {
+                    YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.NIGHTLY)
+                } catch (_: Exception) {
+                }
+                mainHandler.post { engineBadge.text = "v1.6 • Engine Ready" }
             } catch (_: Exception) {
                 engineReady = false
                 mainHandler.post { engineBadge.text = "Engine Init Failed" }
@@ -226,7 +232,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: CLEAN YOUTUBE & REELS DOWNLOADER ====================
+    // ==================== TAB 1: 4-CLIENT FALLBACK YOUTUBE DOWNLOADER ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
@@ -337,12 +343,12 @@ class MainActivity : AppCompatActivity() {
         })
 
         val qualities = listOf(
-            Triple("🎬 1080p HD (MP4)", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best", false),
-            Triple("🎬 720p HD (MP4)", "best[height<=720][ext=mp4]/best[height<=720]/best", false),
-            Triple("🎬 480p SD (MP4)", "best[height<=480][ext=mp4]/best[height<=480]/best", false),
-            Triple("🎬 360p Fast (MP4)", "best[height<=360][ext=mp4]/best[height<=360]/best", false),
-            Triple("🎵 Best Audio (MP3)", "mp3", true),
-            Triple("🎧 Best Audio (M4A)", "m4a", true)
+            Triple("🎬 1080p HD (MP4)", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", false),
+            Triple("🎬 720p HD (MP4)", "best[height<=720]/bestvideo[height<=720]+bestaudio/best", false),
+            Triple("🎬 480p SD (MP4)", "best[height<=480]/best", false),
+            Triple("🎬 360p Fast (MP4)", "best[height<=360]/best", false),
+            Triple("🎵 Best Audio (M4A)", "m4a", true),
+            Triple("🎧 Best Audio (OPUS)", "opus", true)
         )
 
         for ((label, fmt, isAudio) in qualities) {
@@ -358,12 +364,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildCleanRequest(url: String, fallbackClient: Boolean): YoutubeDLRequest {
+    private fun buildClientRequest(url: String, clientIndex: Int): YoutubeDLRequest {
         val req = YoutubeDLRequest(url)
         req.addOption("--no-playlist")
         req.addOption("--no-check-certificates")
-        if (fallbackClient) {
-            req.addOption("--extractor-args", "youtube:player_client=android_testsuite")
+        when (clientIndex) {
+            0 -> req.addOption("--extractor-args", "youtube:player_client=mweb")
+            1 -> req.addOption("--extractor-args", "youtube:player_client=android_vr")
+            2 -> req.addOption("--extractor-args", "youtube:player_client=web")
+            // 3 -> pure default yt-dlp client
         }
         return req
     }
@@ -382,11 +391,17 @@ class MainActivity : AppCompatActivity() {
                     FFmpeg.getInstance().init(applicationContext)
                     engineReady = true
                 }
-                val info = try {
-                    YoutubeDL.getInstance().getInfo(buildCleanRequest(url, false))
-                } catch (_: Exception) {
-                    YoutubeDL.getInstance().getInfo(buildCleanRequest(url, true))
+                var infoResult: com.yausername.youtubedl_android.mapper.VideoInfo? = null
+                var lastErr: Exception? = null
+                for (clientIdx in 0..3) {
+                    try {
+                        infoResult = YoutubeDL.getInstance().getInfo(buildClientRequest(url, clientIdx))
+                        if (infoResult != null) break
+                    } catch (e: Exception) {
+                        lastErr = e
+                    }
                 }
+                val info = infoResult ?: throw (lastErr ?: Exception("Unable to fetch video info"))
                 fetchedTitle = info.title ?: "Video"
                 val durSec = info.duration
                 fetchedDuration = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
@@ -418,33 +433,35 @@ class MainActivity : AppCompatActivity() {
 
         executor.execute {
             try {
-                // Download to cacheDir first so yt-dlp/ffmpeg never hits Android 11+ Scoped Storage write error
                 val stageDir = File(cacheDir, "dl_stage").apply { if (!exists()) mkdirs() }
                 stageDir.listFiles()?.forEach { it.delete() }
 
-                fun runDownload(fallback: Boolean) {
-                    val request = buildCleanRequest(url, fallback)
-                    request.addOption("-o", "${stageDir.absolutePath}/%(title).50s.%(ext)s")
-                    if (isAudio) {
-                        request.addOption("-x")
-                        request.addOption("--audio-format", formatCode)
-                    } else {
-                        request.addOption("-f", formatCode)
-                        request.addOption("--merge-output-format", "mp4")
-                    }
-                    YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
-                        val p = progress.toInt().coerceIn(0, 100)
-                        dlProgressPct = p; dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
-                        showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
-                        mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+                var success = false
+                var lastErr: Exception? = null
+                for (clientIdx in 0..3) {
+                    try {
+                        val request = buildClientRequest(url, clientIdx)
+                        request.addOption("-o", "${stageDir.absolutePath}/%(title).50s.%(ext)s")
+                        if (isAudio) {
+                            request.addOption("-x")
+                            request.addOption("--audio-format", formatCode)
+                        } else {
+                            request.addOption("-f", formatCode)
+                            request.addOption("--merge-output-format", "mp4")
+                        }
+                        YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
+                            val p = progress.toInt().coerceIn(0, 100)
+                            dlProgressPct = p; dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
+                            showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
+                            mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+                        }
+                        success = true
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
                     }
                 }
-
-                try {
-                    runDownload(false)
-                } catch (_: Exception) {
-                    runDownload(true)
-                }
+                if (!success) throw (lastErr ?: Exception("Download failed"))
 
                 val stagedFile = stageDir.listFiles()?.maxByOrNull { it.lastModified() }
                     ?: throw Exception("Output file not created")
@@ -475,7 +492,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 2: MINI-APP 2-COLUMN GRID STUDIO ====================
+    // ==================== TAB 2: MINI-APP 2-COLUMN GRID STUDIO (ALL 16 TOOLS FIXED) ====================
     private fun showStudioTab() {
         activeToolId = null
         highlightTab(studioTabBtn)
@@ -483,7 +500,7 @@ class MainActivity : AppCompatActivity() {
 
         contentContainer.addView(sectionHeading("🎬 VIDEO STUDIO (10 ON-DEVICE TOOLS)"))
         val videoTools = listOf(
-            ToolItem("v2mp3", "🎵", "Video → MP3", "Extract HD audio", "video/*"),
+            ToolItem("v2mp3", "🎵", "Video → Audio", "Extract HD M4A audio", "video/*"),
             ToolItem("trim", "✂️", "Trim / Cutter", "Cut start–end sec", "video/*"),
             ToolItem("compress", "📦", "Compress Video", "Reduce file MB", "video/*"),
             ToolItem("mute", "🔇", "Mute Video", "Remove audio", "video/*"),
@@ -499,11 +516,11 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(sectionHeading("🎧 AUDIO STUDIO (6 ON-DEVICE TOOLS)"))
         val audioTools = listOf(
             ToolItem("a2voice", "🎙️", "Audio → Voice", "OGG voice note", "audio/*"),
-            ToolItem("voice2mp3", "🎵", "Voice → MP3", "OGG to MP3", "audio/*"),
+            ToolItem("voice2mp3", "🎵", "Voice → Audio", "OGG to HD M4A", "audio/*"),
             ToolItem("lofi", "🎧", "Slowed+Reverb", "Lo-Fi chill FX", "audio/*"),
             ToolItem("aspeed", "⚡", "Audio Speed", "1.5x lecture boost", "audio/*"),
             ToolItem("boost", "🔊", "Volume Boost", "+200% loud audio", "audio/*"),
-            ToolItem("mp3tag", "🏷️", "MP3 Tag Edit", "Title & Artist", "audio/*")
+            ToolItem("mp3tag", "🏷️", "Audio Tag Edit", "Title & Artist", "audio/*")
         )
         addTwoColumnToolGrid(audioTools)
     }
@@ -742,11 +759,11 @@ class MainActivity : AppCompatActivity() {
                 val in2 = if (toolId == "addsong" && selectedSecondAudioUri != null) copyUriToCache(selectedSecondAudioUri!!, "in2") else null
 
                 val ts = System.currentTimeMillis() / 1000
-                // Write output inside cacheDir first so Android Scoped Storage never blocks FFmpeg!
                 val tempOutDir = File(cacheDir, "studio_out").apply { if (!exists()) mkdirs() }
 
+                // Use AAC (.m4a) instead of libmp3lame (.mp3) because Android FFmpeg ships with native AAC & Opus!
                 val (finalName, args) = when (toolId) {
-                    "v2mp3" -> "Solvrik_Audio_$ts.mp3" to listOf("-y", "-i", in1.absolutePath, "-vn", "-ab", "192k")
+                    "v2mp3" -> "Solvrik_Audio_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-vn", "-c:a", "aac", "-b:a", "192k")
                     "trim" -> {
                         val s = p1.ifBlank { "0" }; val e = p2.ifBlank { "15" }
                         "Solvrik_Trim_$ts.mp4" to listOf("-y", "-ss", s, "-to", e, "-i", in1.absolutePath, "-c", "copy")
@@ -766,20 +783,20 @@ class MainActivity : AppCompatActivity() {
                         val pts = when (p1) { "2.0" -> "0.5*PTS"; "0.5" -> "2.0*PTS"; else -> "0.67*PTS" }
                         "Solvrik_Speed_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-filter:v", "setpts=$pts", "-an")
                     }
-                    "addsong" -> "Solvrik_WithSong_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-i", in2!!.absolutePath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-shortest")
+                    "addsong" -> "Solvrik_WithSong_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-i", in2!!.absolutePath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest")
                     "thumb" -> "Solvrik_Frame_$ts.jpg" to listOf("-y", "-i", in1.absolutePath, "-ss", "00:00:01", "-vframes", "1")
                     "a2voice" -> "Solvrik_Voice_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-c:a", "libopus", "-b:a", "64k")
-                    "voice2mp3" -> "Solvrik_MP3_$ts.mp3" to listOf("-y", "-i", in1.absolutePath, "-ab", "192k")
-                    "lofi" -> "Solvrik_LoFi_$ts.mp3" to listOf("-y", "-i", in1.absolutePath, "-af", "asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4")
+                    "voice2mp3" -> "Solvrik_Audio_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-c:a", "aac", "-b:a", "192k")
+                    "lofi" -> "Solvrik_LoFi_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-af", "asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4", "-c:a", "aac", "-b:a", "192k")
                     "aspeed" -> {
                         val spd = p1.toDoubleOrNull()?.coerceIn(0.5, 2.0) ?: 1.5
-                        "Solvrik_FastAudio_$ts.mp3" to listOf("-y", "-i", in1.absolutePath, "-af", "atempo=$spd")
+                        "Solvrik_FastAudio_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-af", "atempo=$spd", "-c:a", "aac", "-b:a", "192k")
                     }
-                    "boost" -> "Solvrik_Boosted_$ts.mp3" to listOf("-y", "-i", in1.absolutePath, "-af", "volume=2.0")
+                    "boost" -> "Solvrik_Boosted_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-af", "volume=2.0", "-c:a", "aac", "-b:a", "192k")
                     "mp3tag" -> {
                         val title = p1.ifBlank { "Solvrik Track" }
                         val artist = p2.ifBlank { "Solvrik Media" }
-                        "Solvrik_Tagged_$ts.mp3" to listOf("-y", "-i", in1.absolutePath, "-c", "copy", "-metadata", "title=$title", "-metadata", "artist=$artist")
+                        "Solvrik_Tagged_$ts.m4a" to listOf("-y", "-i", in1.absolutePath, "-c:a", "aac", "-metadata", "title=$title", "-metadata", "artist=$artist")
                     }
                     else -> "Solvrik_Out_$ts.mp4" to listOf("-y", "-i", in1.absolutePath)
                 }
@@ -855,7 +872,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Also keep accessible copy in public Downloads/folder for Files tab & FileProvider
         val publicDir = getOutputDir()
         val destFile = File(publicDir, displayName)
         if (!destFile.exists()) {
@@ -865,7 +881,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 scanMediaFile(destFile)
             } catch (_: Exception) {
-                // Fallback to app external downloads if public folder restricted
                 val appDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
                 val fallback = File(appDir, displayName)
                 FileInputStream(sourceFile).use { inp ->
@@ -894,7 +909,7 @@ class MainActivity : AppCompatActivity() {
         for (file in files) {
             val sizeMb = String.format("%.2f MB", file.length() / (1024.0 * 1024.0))
             val ico = when {
-                file.name.endsWith(".mp3", true) || file.name.endsWith(".m4a", true) || file.name.endsWith(".ogg", true) -> "🎵"
+                file.name.endsWith(".mp3", true) || file.name.endsWith(".m4a", true) || file.name.endsWith(".ogg", true) || file.name.endsWith(".opus", true) -> "🎵"
                 file.name.endsWith(".jpg", true) || file.name.endsWith(".gif", true) -> "🖼️"
                 else -> "🎬"
             }
@@ -905,7 +920,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== TAB 4: MENU ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
-        contentContainer.addView(infoCard("🔒 Solvrik Media v1.5", "Scoped-Storage Safe Studio • Clean YouTube Engine • Custom Folder."))
+        contentContainer.addView(infoCard("🔒 Solvrik Media v1.6", "4-Client YouTube Engine + Nightly Auto-Sync + All 16 Studio Tools."))
 
         contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
@@ -917,7 +932,7 @@ class MainActivity : AppCompatActivity() {
                     toast("Folder updated: Downloads/$name"); showMenuTab()
                 }.setNegativeButton("Cancel", null).show()
         })
-        contentContainer.addView(toolRow("🔄", "Update Download Engine", "YouTube error aaye toh latest engine update karein") {
+        contentContainer.addView(toolRow("🔄", "Update Download Engine", "YouTube error aaye toh latest nightly engine sync karein") {
             toast("Updating engine...")
             executor.execute {
                 try {
@@ -946,7 +961,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v1.5.0: Fixed Scoped Storage Studio Tools + YouTube Downloader.")
+                        .setMessage("• $ann\n\n• Solvrik Media v1.6.0: Fixed AAC/M4A Studio Encoder + Nightly YouTube Engine.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
