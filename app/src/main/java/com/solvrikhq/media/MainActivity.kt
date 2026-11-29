@@ -56,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var savedTabBtn: Button
     private lateinit var menuTabBtn: Button
     private lateinit var engineBadge: TextView
+    private lateinit var filePicker: ActivityResultLauncher<String>
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -83,8 +84,10 @@ class MainActivity : AppCompatActivity() {
     private var pendingParam2 = ""
     private var pendingFirstFileUri: Uri? = null
 
-    private val filePicker: ActivityResultLauncher<String> =
-        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        filePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
             if (uri != null && pendingToolId.isNotBlank()) {
                 if (pendingToolId == "addsong_step1") {
                     pendingFirstFileUri = uri
@@ -97,8 +100,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         applySystemColors()
         setupNotificationChannel()
         requestNotificationPermissionIfNeeded()
