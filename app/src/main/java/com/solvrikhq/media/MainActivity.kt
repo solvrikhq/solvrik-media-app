@@ -19,6 +19,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -38,6 +39,8 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.ReturnCode
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -56,7 +59,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var savedTabBtn: Button
     private lateinit var menuTabBtn: Button
     private lateinit var engineBadge: TextView
-    private lateinit var filePicker: ActivityResultLauncher<String>
+    private lateinit var primaryFilePicker: ActivityResultLauncher<String>
+    private lateinit var secondaryAudioPicker: ActivityResultLauncher<String>
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -65,6 +69,31 @@ class MainActivity : AppCompatActivity() {
     private val dlProcessId = "solvrik_dl_task"
     private val notifChannelId = "solvrik_media_channel"
     private val notifId = 2026
+
+    // Persistent Downloader State (Survives tab switching!)
+    private var savedUrlInput = ""
+    private var fetchedTitle = ""
+    private var fetchedDuration = ""
+    private var dlStatusMessage = "Link paste karke 'Fetch Quality' dabayein"
+    private var dlProgressPct = 0
+    private var isDownloadingNow = false
+    private var lastDownloadedFile: File? = null
+
+    // Live Downloader UI Hooks
+    private var liveDlProgress: ProgressBar? = null
+    private var liveDlStatus: TextView? = null
+    private var liveDlCancelBtn: Button? = null
+    private var liveDlOpenBtn: Button? = null
+
+    // Studio Tool Workspace State
+    private var activeToolId: String? = null
+    private var activeToolTitle: String = ""
+    private var activeToolDesc: String = ""
+    private var activeToolMime: String = "*/*"
+    private var selectedFileUri: Uri? = null
+    private var selectedFileName: String = ""
+    private var selectedSecondAudioUri: Uri? = null
+    private var selectedSecondAudioName: String = ""
 
     // System Theme Colors
     private var cBg = 0
@@ -76,27 +105,22 @@ class MainActivity : AppCompatActivity() {
     private var cMuted = 0
     private var cTabActiveBg = 0
 
-    // Studio Pending Params
-    private var pendingToolId = ""
-    private var pendingTrimStart = "0"
-    private var pendingTrimEnd = "15"
-    private var pendingParam1 = ""
-    private var pendingParam2 = ""
-    private var pendingFirstFileUri: Uri? = null
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        filePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-            if (uri != null && pendingToolId.isNotBlank()) {
-                if (pendingToolId == "addsong_step1") {
-                    pendingFirstFileUri = uri
-                    pendingToolId = "addsong_step2"
-                    toast("Ab Audio / Song file select karein")
-                    filePicker.launch("audio/*")
-                } else {
-                    runStudioTool(uri, pendingToolId)
-                }
+        primaryFilePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            if (uri != null) {
+                selectedFileUri = uri
+                selectedFileName = getFileNameFromUri(uri)
+                if (activeToolId != null) renderToolWorkspace()
+            }
+        }
+
+        secondaryAudioPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            if (uri != null) {
+                selectedSecondAudioUri = uri
+                selectedSecondAudioName = getFileNameFromUri(uri)
+                if (activeToolId != null) renderToolWorkspace()
             }
         }
 
@@ -109,12 +133,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "Updating engine..." }
-                try {
-                    YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.NIGHTLY)
-                } catch (_: Exception) {
-                }
-                mainHandler.post { engineBadge.text = "v1.2 • Engine Ready" }
+                mainHandler.post { engineBadge.text = "v1.3 • Engine Ready" }
             } catch (_: Exception) {
                 engineReady = false
                 mainHandler.post { engineBadge.text = "Engine Init Failed" }
@@ -124,13 +143,9 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(cBg)
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-        // Top Header with Bell Icon
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -153,9 +168,7 @@ class MainActivity : AppCompatActivity() {
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(12)
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(12) }
         }
         titleCol.addView(TextView(this).apply {
             text = "Solvrik Media"
@@ -183,29 +196,26 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(bellBtn)
         root.addView(topBar)
 
-        // Scrollable Body
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             setPadding(dp(14), dp(12), dp(14), dp(16))
         }
         contentContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         scroll.addView(contentContainer)
         root.addView(scroll)
 
-        // Bottom 4-Tab Bar
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(cSurface)
             setPadding(dp(6), dp(8), dp(6), dp(10))
         }
         dlTabBtn = makeBottomTab("📥 Save") { showDownloaderTab() }
-        studioTabBtn = makeBottomTab("🎛️ Studio") { showStudioTab() }
+        studioTabBtn = makeBottomTab("🎛️ Studio") {
+            if (activeToolId != null) renderToolWorkspace() else showStudioTab()
+        }
         savedTabBtn = makeBottomTab("📁 Files") { showSavedTab() }
         menuTabBtn = makeBottomTab("👤 Menu") { showMenuTab() }
 
@@ -222,67 +232,49 @@ class MainActivity : AppCompatActivity() {
     private fun applySystemColors() {
         val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         if (isDark) {
-            cBg = Color.parseColor("#050811")
-            cSurface = Color.parseColor("#090F1C")
-            cCard = Color.parseColor("#121C33")
-            cInput = Color.parseColor("#090F1C")
-            cStroke = Color.parseColor("#1E293B")
-            cText = Color.parseColor("#F8FAFC")
-            cMuted = Color.parseColor("#94A3B8")
-            cTabActiveBg = Color.parseColor("#0D2E25")
+            cBg = Color.parseColor("#050811"); cSurface = Color.parseColor("#090F1C"); cCard = Color.parseColor("#121C33")
+            cInput = Color.parseColor("#090F1C"); cStroke = Color.parseColor("#1E293B"); cText = Color.parseColor("#F8FAFC")
+            cMuted = Color.parseColor("#94A3B8"); cTabActiveBg = Color.parseColor("#0D2E25")
         } else {
-            cBg = Color.parseColor("#F1F5F9")
-            cSurface = Color.parseColor("#FFFFFF")
-            cCard = Color.parseColor("#FFFFFF")
-            cInput = Color.parseColor("#F8FAFC")
-            cStroke = Color.parseColor("#CBD5E1")
-            cText = Color.parseColor("#0F172A")
-            cMuted = Color.parseColor("#475569")
-            cTabActiveBg = Color.parseColor("#D1FAE5")
+            cBg = Color.parseColor("#F1F5F9"); cSurface = Color.parseColor("#FFFFFF"); cCard = Color.parseColor("#FFFFFF")
+            cInput = Color.parseColor("#F8FAFC"); cStroke = Color.parseColor("#CBD5E1"); cText = Color.parseColor("#0F172A")
+            cMuted = Color.parseColor("#475569"); cTabActiveBg = Color.parseColor("#D1FAE5")
         }
     }
 
-    // ==================== TAB 1: FETCH + QUALITY PICKER DOWNLOADER ====================
+    // ==================== TAB 1: PERSISTENT DOWNLOADER ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
-
         contentContainer.addView(sectionHeading("SOLVRIK LINK DOWNLOADER"))
 
         val dlCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardDrawable(cCard, Color.parseColor("#10B981"))
             setPadding(dp(16), dp(16), dp(16), dp(16))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
         }
 
         dlCard.addView(TextView(this).apply {
             text = "YouTube, Shorts, Reels & Video Saver"
-            setTextColor(cText)
-            textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cText); textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD
         })
         dlCard.addView(TextView(this).apply {
-            text = "Folder: Downloads/${getCustomFolderName()} (Menu mein change kar sakte hain)"
-            setTextColor(cMuted)
-            textSize = 11.5f
-            setPadding(0, dp(4), 0, dp(10))
+            text = "Folder: Downloads/${getCustomFolderName()}"
+            setTextColor(cMuted); textSize = 11.5f; setPadding(0, dp(4), 0, dp(10))
         })
 
         val urlInput = EditText(this).apply {
             hint = "Paste YouTube / Shorts / Reels link here..."
-            setHintTextColor(cMuted)
-            setTextColor(cText)
-            textSize = 13.5f
+            setText(savedUrlInput)
+            setHintTextColor(cMuted); setTextColor(cText); textSize = 13.5f
             background = cardDrawable(cInput, cStroke)
             setPadding(dp(12), dp(12), dp(12), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
         }
         dlCard.addView(urlInput)
 
@@ -294,94 +286,91 @@ class MainActivity : AppCompatActivity() {
         }
         val pasteBtn = Button(this).apply {
             text = "📋 Paste"
-            setTextColor(Color.parseColor("#2563EB"))
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#2563EB")); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
             background = cardDrawable(cInput, cStroke)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = cm.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
-                if (clip.isNotBlank()) urlInput.setText(clip) else toast("Clipboard khali hai")
+                if (clip.isNotBlank()) {
+                    urlInput.setText(clip)
+                    savedUrlInput = clip
+                } else toast("Clipboard khali hai")
             }
         }
         val fetchBtn = Button(this).apply {
             text = "🔍 Fetch Quality"
-            setTextColor(Color.WHITE)
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#2563EB"))
-                cornerRadius = dp(10).toFloat()
-            }
+            setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply { setColor(Color.parseColor("#2563EB")); cornerRadius = dp(10).toFloat() }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f).apply { marginStart = dp(6) }
         }
         topBtns.addView(pasteBtn)
         topBtns.addView(fetchBtn)
         dlCard.addView(topBtns)
 
-        // Result & Quality Picker Container
         val resultBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
+            visibility = if (fetchedTitle.isNotBlank()) View.VISIBLE else View.GONE
             setPadding(0, dp(6), 0, dp(6))
         }
         dlCard.addView(resultBox)
 
         val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
-            progress = 0
-            visibility = View.GONE
+            progress = dlProgressPct
+            visibility = if (isDownloadingNow) View.VISIBLE else View.GONE
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { bottomMargin = dp(8) }
         }
         val statusText = TextView(this).apply {
-            text = "Link paste karke 'Fetch Quality' dabayein"
+            text = dlStatusMessage
             setTextColor(Color.parseColor("#10B981"))
             textSize = 12f
             setPadding(0, dp(2), 0, dp(8))
         }
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            visibility = View.GONE
-        }
         val cancelBtn = Button(this).apply {
-            text = "✖ Cancel"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EF4444"))
-                cornerRadius = dp(9).toFloat()
+            text = "✖ Cancel Task"
+            setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+            visibility = if (isDownloadingNow) View.VISIBLE else View.GONE
+            background = GradientDrawable().apply { setColor(Color.parseColor("#EF4444")); cornerRadius = dp(9).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
             }
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
                 YoutubeDL.getInstance().destroyProcessById(dlProcessId)
                 isBusy = false
+                isDownloadingNow = false
+                dlProgressPct = 0
+                dlStatusMessage = "Task cancelled"
                 progressBar.visibility = View.GONE
-                actionRow.visibility = View.GONE
-                statusText.text = "Download cancelled"
+                visibility = View.GONE
+                statusText.text = dlStatusMessage
                 clearNotification()
             }
         }
         val openDownloadedBtn = Button(this).apply {
-            text = "▶️ Open File"
-            setTextColor(Color.WHITE)
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-            visibility = View.GONE
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#10B981"))
-                cornerRadius = dp(9).toFloat()
-            }
+            val f = lastDownloadedFile
+            text = if (f != null) "▶️ Open ${f.name.take(26)}" else "▶️ Open File"
+            setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            visibility = if (f != null && f.exists()) View.VISIBLE else View.GONE
+            background = GradientDrawable().apply { setColor(Color.parseColor("#10B981")); cornerRadius = dp(9).toFloat() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
+                topMargin = dp(4)
             }
+            setOnClickListener { lastDownloadedFile?.let { openSavedFile(it) } }
         }
-        actionRow.addView(cancelBtn)
+
+        liveDlProgress = progressBar
+        liveDlStatus = statusText
+        liveDlCancelBtn = cancelBtn
+        liveDlOpenBtn = openDownloadedBtn
+
+        if (fetchedTitle.isNotBlank()) {
+            populateQualityButtons(resultBox, savedUrlInput)
+        }
 
         dlCard.addView(progressBar)
         dlCard.addView(statusText)
-        dlCard.addView(actionRow)
+        dlCard.addView(cancelBtn)
         dlCard.addView(openDownloadedBtn)
         contentContainer.addView(dlCard)
 
@@ -391,28 +380,59 @@ class MainActivity : AppCompatActivity() {
                 toast("Pehle sahi link paste karein")
                 return@setOnClickListener
             }
-            fetchVideoInfo(link, resultBox, progressBar, statusText, actionRow, openDownloadedBtn)
+            savedUrlInput = link
+            fetchVideoInfo(link, resultBox)
         }
     }
 
-    private fun fetchVideoInfo(
-        url: String,
-        resultBox: LinearLayout,
-        progressBar: ProgressBar,
-        statusText: TextView,
-        actionRow: LinearLayout,
-        openBtn: Button
-    ) {
+    private fun populateQualityButtons(resultBox: LinearLayout, url: String) {
+        resultBox.removeAllViews()
+        resultBox.visibility = View.VISIBLE
+        resultBox.addView(TextView(this).apply {
+            text = "🎬 $fetchedTitle ($fetchedDuration)"
+            setTextColor(cText); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(4), 0, dp(8))
+        })
+
+        val qualities = listOf(
+            Triple("🎬 1080p HD (MP4)", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", false),
+            Triple("🎬 720p HD (MP4)", "bestvideo[height<=720]+bestaudio/best[height<=720]/best", false),
+            Triple("🎬 480p SD (MP4)", "best[height<=480]/best", false),
+            Triple("🎬 360p Fast (MP4)", "best[height<=360]/best", false),
+            Triple("🎵 Best Audio (MP3)", "mp3", true),
+            Triple("🎧 Best Audio (M4A)", "m4a", true)
+        )
+
+        for ((label, fmt, isAudio) in qualities) {
+            resultBox.addView(Button(this).apply {
+                text = label
+                setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+                background = GradientDrawable().apply {
+                    setColor(if (isAudio) Color.parseColor("#10B981") else Color.parseColor("#2563EB"))
+                    cornerRadius = dp(9).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+                setOnClickListener { startQualityDownload(url, fmt, isAudio) }
+            })
+        }
+    }
+
+    private fun fetchVideoInfo(url: String, resultBox: LinearLayout) {
         if (isBusy) {
             toast("Ek task pehle se chal raha hai — Cancel button use karein")
             return
         }
         isBusy = true
+        fetchedTitle = ""
+        lastDownloadedFile = null
         resultBox.removeAllViews()
         resultBox.visibility = View.GONE
-        openBtn.visibility = View.GONE
-        statusText.setTextColor(Color.parseColor("#2563EB"))
-        statusText.text = "🔍 Fetching video details & qualities..."
+        liveDlOpenBtn?.visibility = View.GONE
+        dlStatusMessage = "🔍 Fetching video details..."
+        liveDlStatus?.setTextColor(Color.parseColor("#2563EB"))
+        liveDlStatus?.text = dlStatusMessage
 
         executor.execute {
             try {
@@ -423,84 +443,47 @@ class MainActivity : AppCompatActivity() {
                 }
                 val infoReq = YoutubeDLRequest(url)
                 infoReq.addOption("--no-playlist")
-                infoReq.addOption("--extractor-args", "youtube:player_client=android_vr,android,web")
+                infoReq.addOption("--no-check-certificates")
                 val info = YoutubeDL.getInstance().getInfo(infoReq)
-                val title = info.title ?: "Video"
+                fetchedTitle = info.title ?: "Video"
                 val durSec = info.duration
-                val durStr = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
+                fetchedDuration = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
 
                 mainHandler.post {
                     isBusy = false
-                    statusText.setTextColor(Color.parseColor("#10B981"))
-                    statusText.text = "✅ Found! Neeche se quality choose karein:"
-                    resultBox.visibility = View.VISIBLE
-                    resultBox.addView(TextView(this).apply {
-                        text = "🎬 $title ($durStr)"
-                        setTextColor(cText)
-                        textSize = 13.5f
-                        typeface = Typeface.DEFAULT_BOLD
-                        setPadding(0, dp(4), 0, dp(8))
-                    })
-
-                    val qualities = listOf(
-                        Triple("🎬 1080p HD (MP4)", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best", false),
-                        Triple("🎬 720p HD (MP4)", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best", false),
-                        Triple("🎬 480p SD (MP4)", "best[height<=480][ext=mp4]/best[height<=480]/best", false),
-                        Triple("🎬 360p Fast (MP4)", "best[height<=360][ext=mp4]/best[height<=360]/best", false),
-                        Triple("🎵 Best Audio (MP3)", "mp3", true),
-                        Triple("🎧 Best Audio (M4A)", "m4a", true)
-                    )
-
-                    for ((label, fmt, isAudio) in qualities) {
-                        resultBox.addView(Button(this).apply {
-                            text = label
-                            setTextColor(Color.WHITE)
-                            textSize = 12f
-                            typeface = Typeface.DEFAULT_BOLD
-                            background = GradientDrawable().apply {
-                                setColor(if (isAudio) Color.parseColor("#10B981") else Color.parseColor("#2563EB"))
-                                cornerRadius = dp(9).toFloat()
-                            }
-                            layoutParams = LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT
-                            ).apply { bottomMargin = dp(6) }
-                            setOnClickListener {
-                                startQualityDownload(url, fmt, isAudio, progressBar, statusText, actionRow, openBtn)
-                            }
-                        })
-                    }
+                    dlStatusMessage = "✅ Found! Neeche se quality choose karein:"
+                    liveDlStatus?.setTextColor(Color.parseColor("#10B981"))
+                    liveDlStatus?.text = dlStatusMessage
+                    populateQualityButtons(resultBox, url)
                 }
             } catch (e: Exception) {
                 mainHandler.post {
                     isBusy = false
-                    statusText.setTextColor(Color.parseColor("#EF4444"))
-                    statusText.text = "❌ Fetch failed: ${e.message?.take(120) ?: "Try Update Engine in Menu"}"
+                    dlStatusMessage = "❌ Fetch failed: ${e.message?.take(120) ?: "Try Update Engine in Menu"}"
+                    liveDlStatus?.setTextColor(Color.parseColor("#EF4444"))
+                    liveDlStatus?.text = dlStatusMessage
                 }
             }
         }
     }
 
-    private fun startQualityDownload(
-        url: String,
-        formatCode: String,
-        isAudio: Boolean,
-        progressBar: ProgressBar,
-        statusText: TextView,
-        actionRow: LinearLayout,
-        openBtn: Button
-    ) {
+    private fun startQualityDownload(url: String, formatCode: String, isAudio: Boolean) {
         if (isBusy) {
-            toast("Ek task pehle se chal raha hai...")
+            toast("Ek task pehle se chal raha hai — Cancel button use karein")
             return
         }
         isBusy = true
-        openBtn.visibility = View.GONE
-        progressBar.visibility = View.VISIBLE
-        progressBar.progress = 0
-        actionRow.visibility = View.VISIBLE
-        statusText.setTextColor(Color.parseColor("#2563EB"))
-        statusText.text = "Starting download..."
+        isDownloadingNow = true
+        dlProgressPct = 0
+        lastDownloadedFile = null
+        dlStatusMessage = "Starting download..."
+
+        liveDlOpenBtn?.visibility = View.GONE
+        liveDlProgress?.visibility = View.VISIBLE
+        liveDlProgress?.progress = 0
+        liveDlCancelBtn?.visibility = View.VISIBLE
+        liveDlStatus?.setTextColor(Color.parseColor("#2563EB"))
+        liveDlStatus?.text = dlStatusMessage
         showProgressNotification("Solvrik Media", "Starting download...", 0)
 
         executor.execute {
@@ -510,7 +493,7 @@ class MainActivity : AppCompatActivity() {
 
                 val request = YoutubeDLRequest(url)
                 request.addOption("--no-playlist")
-                request.addOption("--extractor-args", "youtube:player_client=android_vr,android,web")
+                request.addOption("--no-check-certificates")
                 request.addOption("-o", "${outDir.absolutePath}/%(title).50s.%(ext)s")
                 if (isAudio) {
                     request.addOption("-x")
@@ -522,10 +505,12 @@ class MainActivity : AppCompatActivity() {
 
                 YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
                     val p = progress.toInt().coerceIn(0, 100)
+                    dlProgressPct = p
+                    dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
                     showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
                     mainHandler.post {
-                        progressBar.progress = p
-                        statusText.text = "Downloading... $p% (ETA: ${eta}s)"
+                        liveDlProgress?.progress = p
+                        liveDlStatus?.text = dlStatusMessage
                     }
                 }
 
@@ -533,217 +518,390 @@ class MainActivity : AppCompatActivity() {
                     ?: outDir.listFiles()?.maxByOrNull { it.lastModified() }
 
                 if (newFile != null) scanMediaFile(newFile)
+                lastDownloadedFile = newFile
 
                 mainHandler.post {
                     isBusy = false
-                    progressBar.progress = 100
-                    actionRow.visibility = View.GONE
-                    statusText.setTextColor(Color.parseColor("#10B981"))
-                    statusText.text = "✅ Saved in Downloads/${getCustomFolderName()}!"
-                    showDoneNotification("Download Complete", newFile?.name ?: "Saved in Downloads/${getCustomFolderName()}")
+                    isDownloadingNow = false
+                    dlProgressPct = 100
+                    dlStatusMessage = "✅ Saved in Downloads/${getCustomFolderName()}!"
+                    liveDlProgress?.progress = 100
+                    liveDlCancelBtn?.visibility = View.GONE
+                    liveDlStatus?.setTextColor(Color.parseColor("#10B981"))
+                    liveDlStatus?.text = dlStatusMessage
+                    showDoneNotification("Download Complete", newFile?.name ?: "Saved")
                     if (newFile != null) {
-                        openBtn.visibility = View.VISIBLE
-                        openBtn.text = "▶️ Open ${newFile.name.take(28)}"
-                        openBtn.setOnClickListener { openSavedFile(newFile) }
+                        liveDlOpenBtn?.visibility = View.VISIBLE
+                        liveDlOpenBtn?.text = "▶️ Open ${newFile.name.take(26)}"
+                        liveDlOpenBtn?.setOnClickListener { openSavedFile(newFile) }
                     }
                 }
             } catch (e: Exception) {
                 mainHandler.post {
                     isBusy = false
-                    progressBar.visibility = View.GONE
-                    actionRow.visibility = View.GONE
-                    statusText.setTextColor(Color.parseColor("#EF4444"))
-                    statusText.text = "❌ Error: ${e.message?.take(120) ?: "Failed"}"
+                    isDownloadingNow = false
+                    dlStatusMessage = "❌ Error: ${e.message?.take(120) ?: "Failed"}"
+                    liveDlProgress?.visibility = View.GONE
+                    liveDlCancelBtn?.visibility = View.GONE
+                    liveDlStatus?.setTextColor(Color.parseColor("#EF4444"))
+                    liveDlStatus?.text = dlStatusMessage
                     clearNotification()
                 }
             }
         }
     }
 
-    // ==================== TAB 2: ALL 17 VIDEO & AUDIO STUDIO TOOLS ====================
+    // ==================== TAB 2: MINI-APP STYLE STUDIO & WORKSPACE ====================
     private fun showStudioTab() {
+        activeToolId = null
         highlightTab(studioTabBtn)
         contentContainer.removeAllViews()
 
-        contentContainer.addView(sectionHeading("VIDEO STUDIO (11 ON-DEVICE TOOLS)"))
-        contentContainer.addView(toolRow("🎵", "Video → MP3", "Kisi bhi video se HD MP3 audio nikalein") { pickFileForTool("v2mp3", "video/*") })
-        contentContainer.addView(toolRow("✂️", "Trim / Cutter", "Start–End seconds dekar video cut karein") { askTrimRangeAndPick() })
-        contentContainer.addView(toolRow("📦", "Compress Video", "Video ka size (MB) kam karein") { pickFileForTool("compress", "video/*") })
-        contentContainer.addView(toolRow("🔇", "Mute Video", "Video se background sound hatayein") { pickFileForTool("mute", "video/*") })
-        contentContainer.addView(toolRow("🎞️", "Video → GIF", "Video clip ko animated GIF banayein") { pickFileForTool("v2gif", "video/*") })
-        contentContainer.addView(toolRow("🔄", "Format Converter", "Video ko MP4 ya MKV format mein badlein") { askFormatAndPick() })
-        contentContainer.addView(toolRow("📐", "Crop Video as Ratio", "9:16 Reels, 1:1 Square, ya 16:9 YouTube") { askRatioAndPick() })
-        contentContainer.addView(toolRow("✂️", "Auto Crop Video", "Video ko clean 1:1 square center crop karein") {
-            pendingParam1 = "1:1"
-            pickFileForTool("ratio", "video/*")
+        contentContainer.addView(sectionHeading("VIDEO STUDIO (TAP TOOL TO OPEN WORKSPACE)"))
+        contentContainer.addView(toolRow("🎵", "Video → MP3", "Kisi bhi video se HD MP3 audio nikalein") {
+            openToolWorkspace("v2mp3", "🎵 Video → MP3", "Video file select karein aur HD MP3 audio nikalein.", "video/*")
         })
-        contentContainer.addView(toolRow("⚡", "Video Speed", "Video ko 1.5x Fast ya 0.5x Slow-Mo karein") { askVideoSpeedAndPick() })
+        contentContainer.addView(toolRow("✂️", "Trim / Cutter", "Start–End seconds dekar video cut karein") {
+            openToolWorkspace("trim", "✂️ Trim / Cutter", "Video select karke start aur end seconds daalein.", "video/*")
+        })
+        contentContainer.addView(toolRow("📦", "Compress Video", "Video ka size (MB) kam karein") {
+            openToolWorkspace("compress", "📦 Compress Video", "Video file select karein aur size compress karein.", "video/*")
+        })
+        contentContainer.addView(toolRow("🔇", "Mute Video", "Video se background sound hatayein") {
+            openToolWorkspace("mute", "🔇 Mute Video", "Video ka sound completely remove karein.", "video/*")
+        })
+        contentContainer.addView(toolRow("🎞️", "Video → GIF", "Video clip ko animated GIF banayein") {
+            openToolWorkspace("v2gif", "🎞️ Video → GIF", "First 10 seconds ko smooth GIF mein badlein.", "video/*")
+        })
+        contentContainer.addView(toolRow("🔄", "Format Converter", "Video ko MP4 ya MKV format mein badlein") {
+            openToolWorkspace("convert", "🔄 Format Converter", "Output format choose karke video convert karein.", "video/*")
+        })
+        contentContainer.addView(toolRow("📐", "Crop Video as Ratio", "9:16 Reels, 1:1 Square, ya 16:9 YouTube") {
+            openToolWorkspace("ratio", "📐 Crop Video as Ratio", "Reels (9:16), Square (1:1), ya YouTube (16:9) crop.", "video/*")
+        })
+        contentContainer.addView(toolRow("⚡", "Video Speed", "Video ko 1.5x Fast ya 0.5x Slow-Mo karein") {
+            openToolWorkspace("vspeed", "⚡ Video Speed", "Fast motion ya Slow motion apply karein.", "video/*")
+        })
         contentContainer.addView(toolRow("🎶", "Add Song to Video", "Video mein apna pasandida song lagayein") {
-            toast("Step 1: Video file select karein")
-            pickFileForTool("addsong_step1", "video/*")
+            openToolWorkspace("addsong", "🎶 Add Song to Video", "Video aur Audio dono select karke merge karein.", "video/*")
         })
-        contentContainer.addView(toolRow("🖼️", "Extract HD Frame", "Video ka HD photo/thumbnail save karein") { pickFileForTool("thumb", "video/*") })
+        contentContainer.addView(toolRow("🖼️", "Extract HD Frame", "Video ka HD photo/thumbnail save karein") {
+            openToolWorkspace("thumb", "🖼️ Extract HD Frame", "Video se high-quality JPG photo nikalein.", "video/*")
+        })
 
-        contentContainer.addView(sectionHeading("AUDIO STUDIO (6 ON-DEVICE TOOLS)"))
-        contentContainer.addView(toolRow("🎙️", "Audio → Voice Note", "MP3/Audio ko Telegram/WhatsApp OGG Voice banayein") { pickFileForTool("a2voice", "audio/*") })
-        contentContainer.addView(toolRow("🎵", "Voice Note → MP3", "OGG/Voice Note ko standard MP3 banayein") { pickFileForTool("voice2mp3", "audio/*") })
-        contentContainer.addView(toolRow("🎧", "Slowed + Reverb (Lo-Fi)", "Song ko Lo-Fi slowed + echo banayein") { pickFileForTool("lofi", "audio/*") })
-        contentContainer.addView(toolRow("⚡", "Audio Speed (1.5x)", "Audio/lecture ki speed 1.5x fast karein") { pickFileForTool("aspeed", "audio/*") })
-        contentContainer.addView(toolRow("🔊", "Volume Booster (+200%)", "Low audio/song ki awaaz double karein") { pickFileForTool("boost", "audio/*") })
-        contentContainer.addView(toolRow("🏷️", "MP3 Tag Editor", "Song ka Title aur Artist name edit karein") { askMp3TagsAndPick() })
+        contentContainer.addView(sectionHeading("AUDIO STUDIO (TAP TOOL TO OPEN WORKSPACE)"))
+        contentContainer.addView(toolRow("🎙️", "Audio → Voice Note", "MP3/Audio ko Telegram/WhatsApp OGG Voice banayein") {
+            openToolWorkspace("a2voice", "🎙️ Audio → Voice Note", "Audio ko OGG Opus voice note format mein badlein.", "audio/*")
+        })
+        contentContainer.addView(toolRow("🎵", "Voice Note → MP3", "OGG/Voice Note ko standard MP3 banayein") {
+            openToolWorkspace("voice2mp3", "🎵 Voice Note → MP3", "Voice note ya OGG audio ko MP3 banayein.", "audio/*")
+        })
+        contentContainer.addView(toolRow("🎧", "Slowed + Reverb (Lo-Fi)", "Song ko Lo-Fi slowed + echo banayein") {
+            openToolWorkspace("lofi", "🎧 Slowed + Reverb (Lo-Fi)", "Song ko aesthetic Lo-Fi slowed + reverb banayein.", "audio/*")
+        })
+        contentContainer.addView(toolRow("⚡", "Audio Speed (1.5x)", "Audio/lecture ki speed 1.5x fast karein") {
+            openToolWorkspace("aspeed", "⚡ Audio Speed", "Lecture ya audio speed badhayein.", "audio/*")
+        })
+        contentContainer.addView(toolRow("🔊", "Volume Booster (+200%)", "Low audio/song ki awaaz double karein") {
+            openToolWorkspace("boost", "🔊 Volume Booster", "Low sound audio ko 200% boost karein.", "audio/*")
+        })
+        contentContainer.addView(toolRow("🏷️", "MP3 Tag Editor", "Song ka Title aur Artist name edit karein") {
+            openToolWorkspace("mp3tag", "🏷️ MP3 Tag Editor", "Song ka Title aur Artist name save karein.", "audio/*")
+        })
     }
 
-    private fun pickFileForTool(toolId: String, mime: String) {
+    private fun openToolWorkspace(id: String, title: String, desc: String, mime: String) {
+        activeToolId = id
+        activeToolTitle = title
+        activeToolDesc = desc
+        activeToolMime = mime
+        selectedFileUri = null
+        selectedFileName = ""
+        selectedSecondAudioUri = null
+        selectedSecondAudioName = ""
+        renderToolWorkspace()
+    }
+
+    private fun renderToolWorkspace() {
+        highlightTab(studioTabBtn)
+        contentContainer.removeAllViews()
+
+        val backBtn = Button(this).apply {
+            text = "← Back to All Studio Tools"
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            background = cardDrawable(cCard, cStroke)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+            setOnClickListener { showStudioTab() }
+        }
+        contentContainer.addView(backBtn)
+
+        val wsCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(cCard, Color.parseColor("#10B981"))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        wsCard.addView(TextView(this).apply {
+            text = activeToolTitle
+            setTextColor(cText); textSize = 17f; typeface = Typeface.DEFAULT_BOLD
+        })
+        wsCard.addView(TextView(this).apply {
+            text = activeToolDesc
+            setTextColor(cMuted); textSize = 12.5f
+            setPadding(0, dp(4), 0, dp(14))
+        })
+
+        // Step 1: Select Primary File
+        val pickBtn = Button(this).apply {
+            text = if (selectedFileName.isBlank()) "📂 Step 1: Choose File From Phone" else "✅ Selected: $selectedFileName"
+            setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                setColor(if (selectedFileName.isBlank()) Color.parseColor("#2563EB") else Color.parseColor("#0D9488"))
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+            setOnClickListener { primaryFilePicker.launch(activeToolMime) }
+        }
+        wsCard.addView(pickBtn)
+
+        // Dynamic Options Inputs per Tool
+        var optInput1: EditText? = null
+        var optInput2: EditText? = null
+
+        when (activeToolId) {
+            "trim" -> {
+                optInput1 = EditText(this).apply {
+                    hint = "Start Second (e.g. 0)"; setText("0")
+                    inputType = InputType.TYPE_CLASS_NUMBER; setTextColor(cText); setHintTextColor(cMuted)
+                    background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+                }
+                optInput2 = EditText(this).apply {
+                    hint = "End Second (e.g. 15)"; setText("15")
+                    inputType = InputType.TYPE_CLASS_NUMBER; setTextColor(cText); setHintTextColor(cMuted)
+                    background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+                }
+                wsCard.addView(optInput1); wsCard.addView(optInput2)
+            }
+            "ratio" -> {
+                optInput1 = EditText(this).apply {
+                    hint = "Ratio: 9:16, 1:1, or 16:9"; setText("9:16")
+                    setTextColor(cText); setHintTextColor(cMuted)
+                    background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+                }
+                wsCard.addView(optInput1)
+            }
+            "convert" -> {
+                optInput1 = EditText(this).apply {
+                    hint = "Format: mp4 or mkv"; setText("mp4")
+                    setTextColor(cText); setHintTextColor(cMuted)
+                    background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+                }
+                wsCard.addView(optInput1)
+            }
+            "vspeed", "aspeed" -> {
+                optInput1 = EditText(this).apply {
+                    hint = "Speed: 1.5, 2.0, or 0.5"; setText("1.5")
+                    setTextColor(cText); setHintTextColor(cMuted)
+                    background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+                }
+                wsCard.addView(optInput1)
+            }
+            "mp3tag" -> {
+                optInput1 = EditText(this).apply {
+                    hint = "Song Title"; setText("Solvrik Track")
+                    setTextColor(cText); setHintTextColor(cMuted)
+                    background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+                }
+                optInput2 = EditText(this).apply {
+                    hint = "Artist Name"; setText("Solvrik Media")
+                    setTextColor(cText); setHintTextColor(cMuted)
+                    background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+                }
+                wsCard.addView(optInput1); wsCard.addView(optInput2)
+            }
+            "addsong" -> {
+                val pickAudioBtn = Button(this).apply {
+                    text = if (selectedSecondAudioName.isBlank()) "🎵 Step 2: Choose Song / Audio" else "✅ Song: $selectedSecondAudioName"
+                    setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+                    background = GradientDrawable().apply {
+                        setColor(if (selectedSecondAudioName.isBlank()) Color.parseColor("#3B82F6") else Color.parseColor("#0D9488"))
+                        cornerRadius = dp(10).toFloat()
+                    }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(12)
+                    }
+                    setOnClickListener { secondaryAudioPicker.launch("audio/*") }
+                }
+                wsCard.addView(pickAudioBtn)
+            }
+        }
+
+        val statusTxt = TextView(this).apply {
+            text = "Ready to process"
+            setTextColor(Color.parseColor("#10B981"))
+            textSize = 12.5f
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        val openOutBtn = Button(this).apply {
+            text = "▶️ Open Output File"
+            setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
+            visibility = View.GONE
+            background = GradientDrawable().apply { setColor(Color.parseColor("#10B981")); cornerRadius = dp(10).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+
+        val runBtn = Button(this).apply {
+            text = "⚡ Start Processing"
+            setTextColor(Color.WHITE); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply { setColor(Color.parseColor("#10B981")); cornerRadius = dp(10).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnClickListener {
+                val uri = selectedFileUri
+                if (uri == null) {
+                    toast("Pehle Step 1 mein file select karein")
+                    return@setOnClickListener
+                }
+                if (activeToolId == "addsong" && selectedSecondAudioUri == null) {
+                    toast("Step 2 mein song/audio select karein")
+                    return@setOnClickListener
+                }
+                executeFFmpegKitTool(
+                    uri = uri,
+                    toolId = activeToolId ?: "",
+                    p1 = optInput1?.text?.toString()?.trim() ?: "",
+                    p2 = optInput2?.text?.toString()?.trim() ?: "",
+                    statusTxt = statusTxt,
+                    openOutBtn = openOutBtn
+                )
+            }
+        }
+
+        wsCard.addView(statusTxt)
+        wsCard.addView(runBtn)
+        wsCard.addView(openOutBtn)
+        contentContainer.addView(wsCard)
+    }
+
+    private fun executeFFmpegKitTool(
+        uri: Uri,
+        toolId: String,
+        p1: String,
+        p2: String,
+        statusTxt: TextView,
+        openOutBtn: Button
+    ) {
         if (isBusy) {
             toast("Ek process pehle se chal raha hai...")
             return
         }
-        pendingToolId = toolId
-        filePicker.launch(mime)
-    }
-
-    private fun askTrimRangeAndPick() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(10), dp(18), dp(4)) }
-        val s = EditText(this).apply { hint = "Start sec (e.g. 0)"; setText("0"); inputType = InputType.TYPE_CLASS_NUMBER }
-        val e = EditText(this).apply { hint = "End sec (e.g. 15)"; setText("15"); inputType = InputType.TYPE_CLASS_NUMBER }
-        box.addView(s); box.addView(e)
-        AlertDialog.Builder(this).setTitle("✂️ Trim Video (Seconds)").setView(box)
-            .setPositiveButton("Select Video") { _, _ ->
-                pendingTrimStart = s.text.toString().ifBlank { "0" }
-                pendingTrimEnd = e.text.toString().ifBlank { "15" }
-                pickFileForTool("trim", "video/*")
-            }.setNegativeButton("Cancel", null).show()
-    }
-
-    private fun askRatioAndPick() {
-        val options = arrayOf("9:16 (Reels / Shorts)", "1:1 (Square)", "16:9 (YouTube)")
-        AlertDialog.Builder(this).setTitle("📐 Select Aspect Ratio")
-            .setItems(options) { _, which ->
-                pendingParam1 = when (which) { 0 -> "9:16"; 1 -> "1:1"; else -> "16:9" }
-                pickFileForTool("ratio", "video/*")
-            }.show()
-    }
-
-    private fun askFormatAndPick() {
-        val options = arrayOf("Convert to MP4", "Convert to MKV")
-        AlertDialog.Builder(this).setTitle("🔄 Select Output Format")
-            .setItems(options) { _, which ->
-                pendingParam1 = if (which == 0) "mp4" else "mkv"
-                pickFileForTool("convert", "video/*")
-            }.show()
-    }
-
-    private fun askVideoSpeedAndPick() {
-        val options = arrayOf("1.5x Fast", "2.0x Super Fast", "0.5x Slow-Mo")
-        AlertDialog.Builder(this).setTitle("⚡ Select Video Speed")
-            .setItems(options) { _, which ->
-                pendingParam1 = when (which) { 0 -> "1.5"; 1 -> "2.0"; else -> "0.5" }
-                pickFileForTool("vspeed", "video/*")
-            }.show()
-    }
-
-    private fun askMp3TagsAndPick() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(10), dp(18), dp(4)) }
-        val t = EditText(this).apply { hint = "Song Title" }
-        val a = EditText(this).apply { hint = "Artist Name" }
-        box.addView(t); box.addView(a)
-        AlertDialog.Builder(this).setTitle("🏷️ MP3 Tag Editor").setView(box)
-            .setPositiveButton("Select MP3") { _, _ ->
-                pendingParam1 = t.text.toString().ifBlank { "Solvrik Track" }
-                pendingParam2 = a.text.toString().ifBlank { "Solvrik Media" }
-                pickFileForTool("mp3tag", "audio/*")
-            }.setNegativeButton("Cancel", null).show()
-    }
-
-    private fun runStudioTool(uri: Uri, toolId: String) {
         isBusy = true
-        toast("Processing started...")
-        showProgressNotification("Solvrik Studio", "Processing media...", 50)
+        openOutBtn.visibility = View.GONE
+        statusTxt.setTextColor(Color.parseColor("#38BDF8"))
+        statusTxt.text = "⏳ Processing on device..."
+        showProgressNotification("Solvrik Studio", "Processing $activeToolTitle...", 50)
 
         executor.execute {
             try {
-                val inputFile = copyUriToCache(uri, "in1")
+                val in1 = copyUriToCache(uri, "in1")
+                val in2 = if (toolId == "addsong" && selectedSecondAudioUri != null) {
+                    copyUriToCache(selectedSecondAudioUri!!, "in2")
+                } else null
+
                 val ts = System.currentTimeMillis() / 1000
                 val outDir = getOutputDir()
-                val ffmpegBin = File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
-                if (!ffmpegBin.exists()) throw Exception("Media engine binary not found")
 
-                var secondFile: File? = null
-                val (outFile, args) = when (toolId) {
-                    "v2mp3" -> File(outDir, "Solvrik_Audio_$ts.mp3") to listOf("-y", "-i", inputFile.absolutePath, "-vn", "-ab", "192k")
-                    "trim" -> File(outDir, "Solvrik_Trim_$ts.mp4") to listOf("-y", "-ss", pendingTrimStart, "-to", pendingTrimEnd, "-i", inputFile.absolutePath, "-c", "copy")
-                    "compress" -> File(outDir, "Solvrik_Compressed_$ts.mp4") to listOf("-y", "-i", inputFile.absolutePath, "-vf", "scale=-2:720", "-c:v", "mpeg4", "-q:v", "8", "-c:a", "aac")
-                    "mute" -> File(outDir, "Solvrik_Muted_$ts.mp4") to listOf("-y", "-i", inputFile.absolutePath, "-an", "-c:v", "copy")
-                    "v2gif" -> File(outDir, "Solvrik_Gif_$ts.gif") to listOf("-y", "-t", "10", "-i", inputFile.absolutePath, "-vf", "fps=10,scale=360:-1:flags=lanczos")
-                    "convert" -> File(outDir, "Solvrik_Converted_$ts.$pendingParam1") to listOf("-y", "-i", inputFile.absolutePath, "-c", "copy")
+                val (outFile, cmd) = when (toolId) {
+                    "v2mp3" -> File(outDir, "Solvrik_Audio_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -vn -ab 192k"
+                    "trim" -> {
+                        val s = p1.ifBlank { "0" }; val e = p2.ifBlank { "15" }
+                        File(outDir, "Solvrik_Trim_$ts.mp4") to "-y -ss $s -to $e -i \"${in1.absolutePath}\" -c copy"
+                    }
+                    "compress" -> File(outDir, "Solvrik_Compressed_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -vf scale=-2:720 -c:v libx264 -crf 28 -preset ultrafast -c:a aac"
+                    "mute" -> File(outDir, "Solvrik_Muted_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -an -c:v copy"
+                    "v2gif" -> File(outDir, "Solvrik_Gif_$ts.gif") to "-y -t 10 -i \"${in1.absolutePath}\" -vf fps=10,scale=360:-1:flags=lanczos"
+                    "convert" -> {
+                        val ext = if (p1.equals("mkv", true)) "mkv" else "mp4"
+                        File(outDir, "Solvrik_Converted_$ts.$ext") to "-y -i \"${in1.absolutePath}\" -c copy"
+                    }
                     "ratio" -> {
-                        val cropFilter = when (pendingParam1) {
-                            "9:16" -> "crop=ih*9/16:ih"
+                        val crop = when (p1) {
                             "1:1" -> "crop=min(iw\\,ih):min(iw\\,ih)"
-                            else -> "crop=iw:iw*9/16"
+                            "16:9" -> "crop=iw:iw*9/16"
+                            else -> "crop=ih*9/16:ih"
                         }
-                        File(outDir, "Solvrik_Crop_$ts.mp4") to listOf("-y", "-i", inputFile.absolutePath, "-vf", cropFilter, "-c:a", "copy")
+                        File(outDir, "Solvrik_Crop_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -vf \"$crop\" -c:a copy"
                     }
                     "vspeed" -> {
-                        val pts = when (pendingParam1) { "1.5" -> "0.67*PTS"; "2.0" -> "0.5*PTS"; else -> "2.0*PTS" }
-                        File(outDir, "Solvrik_Speed_$ts.mp4") to listOf("-y", "-i", inputFile.absolutePath, "-filter:v", "setpts=$pts", "-an")
+                        val pts = when (p1) { "2.0" -> "0.5*PTS"; "0.5" -> "2.0*PTS"; else -> "0.67*PTS" }
+                        File(outDir, "Solvrik_Speed_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -filter:v \"setpts=$pts\" -an"
                     }
-                    "addsong_step2" -> {
-                        val vidUri = pendingFirstFileUri ?: throw Exception("Video file missing")
-                        secondFile = copyUriToCache(vidUri, "vid")
-                        File(outDir, "Solvrik_WithSong_$ts.mp4") to listOf("-y", "-i", secondFile.absolutePath, "-i", inputFile.absolutePath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-shortest")
+                    "addsong" -> File(outDir, "Solvrik_WithSong_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -i \"${in2?.absolutePath}\" -map 0:v:0 -map 1:a:0 -c:v copy -shortest"
+                    "thumb" -> File(outDir, "Solvrik_Frame_$ts.jpg") to "-y -i \"${in1.absolutePath}\" -ss 00:00:01 -vframes 1"
+                    "a2voice" -> File(outDir, "Solvrik_Voice_$ts.ogg") to "-y -i \"${in1.absolutePath}\" -c:a libopus -b:a 64k"
+                    "voice2mp3" -> File(outDir, "Solvrik_MP3_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -ab 192k"
+                    "lofi" -> File(outDir, "Solvrik_LoFi_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -af \"asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4\""
+                    "aspeed" -> {
+                        val spd = p1.toDoubleOrNull()?.coerceIn(0.5, 2.0) ?: 1.5
+                        File(outDir, "Solvrik_FastAudio_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -af \"atempo=$spd\""
                     }
-                    "thumb" -> File(outDir, "Solvrik_Frame_$ts.jpg") to listOf("-y", "-i", inputFile.absolutePath, "-ss", "00:00:01", "-vframes", "1")
-                    "a2voice" -> File(outDir, "Solvrik_Voice_$ts.ogg") to listOf("-y", "-i", inputFile.absolutePath, "-c:a", "libopus", "-b:a", "64k")
-                    "voice2mp3" -> File(outDir, "Solvrik_MP3_$ts.mp3") to listOf("-y", "-i", inputFile.absolutePath, "-ab", "192k")
-                    "lofi" -> File(outDir, "Solvrik_LoFi_$ts.mp3") to listOf("-y", "-i", inputFile.absolutePath, "-af", "asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4")
-                    "aspeed" -> File(outDir, "Solvrik_FastAudio_$ts.mp3") to listOf("-y", "-i", inputFile.absolutePath, "-af", "atempo=1.5")
-                    "boost" -> File(outDir, "Solvrik_Boosted_$ts.mp3") to listOf("-y", "-i", inputFile.absolutePath, "-af", "volume=2.0")
-                    "mp3tag" -> File(outDir, "Solvrik_Tagged_$ts.mp3") to listOf("-y", "-i", inputFile.absolutePath, "-c", "copy", "-metadata", "title=$pendingParam1", "-metadata", "artist=$pendingParam2")
-                    else -> File(outDir, "Solvrik_Out_$ts.mp4") to listOf("-y", "-i", inputFile.absolutePath)
+                    "boost" -> File(outDir, "Solvrik_Boosted_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -af \"volume=2.0\""
+                    "mp3tag" -> {
+                        val title = p1.ifBlank { "Solvrik Track" }.replace("\"", "")
+                        val artist = p2.ifBlank { "Solvrik Media" }.replace("\"", "")
+                        File(outDir, "Solvrik_Tagged_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -c copy -metadata title=\"$title\" -metadata artist=\"$artist\""
+                    }
+                    else -> File(outDir, "Solvrik_Out_$ts.mp4") to "-y -i \"${in1.absolutePath}\""
                 }
 
-                val cmd = mutableListOf(ffmpegBin.absolutePath)
-                cmd.addAll(args)
-                cmd.add(outFile.absolutePath)
+                val session = FFmpegKit.execute("$cmd \"${outFile.absolutePath}\"")
+                in1.delete()
+                in2?.delete()
 
-                val pb = ProcessBuilder(cmd)
-                pb.environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
-                pb.redirectErrorStream(true)
-                val proc = pb.start()
-                proc.inputStream.bufferedReader().readText()
-                val exit = proc.waitFor()
-                inputFile.delete()
-                secondFile?.delete()
-
-                if (exit == 0 && outFile.exists()) scanMediaFile(outFile)
+                val ok = ReturnCode.isSuccess(session.returnCode) && outFile.exists()
+                if (ok) scanMediaFile(outFile)
 
                 mainHandler.post {
                     isBusy = false
-                    if (exit == 0 && outFile.exists()) {
-                        showDoneNotification("Studio Task Complete", outFile.name)
-                        AlertDialog.Builder(this)
-                            .setTitle("✅ Saved Successfully")
-                            .setMessage("File: ${outFile.name}\nFolder: Downloads/${getCustomFolderName()}")
-                            .setPositiveButton("▶️ Open File") { _, _ -> openSavedFile(outFile) }
-                            .setNegativeButton("OK", null)
-                            .show()
+                    if (ok) {
+                        statusTxt.setTextColor(Color.parseColor("#10B981"))
+                        statusTxt.text = "✅ Saved: ${outFile.name}"
+                        showDoneNotification("Studio Complete", outFile.name)
+                        openOutBtn.visibility = View.VISIBLE
+                        openOutBtn.text = "▶️ Open ${outFile.name}"
+                        openOutBtn.setOnClickListener { openSavedFile(outFile) }
                     } else {
+                        statusTxt.setTextColor(Color.parseColor("#EF4444"))
+                        statusTxt.text = "❌ Failed: ${session.failStackTrace?.take(120) ?: "Unsupported file"}"
                         clearNotification()
-                        toast("❌ Processing failed (code $exit)")
                     }
                 }
             } catch (e: Exception) {
                 mainHandler.post {
                     isBusy = false
+                    statusTxt.setTextColor(Color.parseColor("#EF4444"))
+                    statusTxt.text = "❌ Error: ${e.message}"
                     clearNotification()
-                    toast("❌ Error: ${e.message}")
                 }
             }
         }
     }
 
-    // ==================== TAB 3: SAVED FILES WITH DIRECT OPEN ====================
+    // ==================== TAB 3: SAVED FILES ====================
     private fun showSavedTab() {
         highlightTab(savedTabBtn)
         contentContainer.removeAllViews()
@@ -762,17 +920,15 @@ class MainActivity : AppCompatActivity() {
                 file.name.endsWith(".jpg", true) || file.name.endsWith(".gif", true) -> "🖼️"
                 else -> "🎬"
             }
-            contentContainer.addView(toolRow(ico, file.name, "Size: $sizeMb • Tap to Open") {
-                openSavedFile(file)
-            })
+            contentContainer.addView(toolRow(ico, file.name, "Size: $sizeMb • Tap to Open") { openSavedFile(file) })
         }
     }
 
-    // ==================== TAB 4: MENU, CUSTOM FOLDER & ENGINE ====================
+    // ==================== TAB 4: MENU ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn)
         contentContainer.removeAllViews()
-        contentContainer.addView(infoCard("🔒 Solvrik Media v1.2", "17 On-Device Tools • Quality Picker • Background Progress • Auto System Theme."))
+        contentContainer.addView(infoCard("🔒 Solvrik Media v1.3", "Mini-App Style Workspaces • Persistent Downloads • Auto System Theme."))
 
         contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
@@ -803,7 +959,6 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(toolRow("🌐", "Solvrik Web", "solvrikhq.github.io") { openUrl("https://solvrikhq.github.io/") })
     }
 
-    // ==================== IN-APP NOTIFICATIONS DIALOG (BELL ICON) ====================
     private fun showNotificationsDialog() {
         toast("Checking updates...")
         executor.execute {
@@ -815,7 +970,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v1.2.0: 17 Tools + Quality Picker + Custom Save Folder active.")
+                        .setMessage("• $ann\n\n• Solvrik Media v1.3.0: Dedicated Tool Workspaces + Fixed YouTube Engine active.")
                         .setPositiveButton("OK", null)
                         .show()
                 }
@@ -825,20 +980,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== SYSTEM NOTIFICATIONS & FILE HELPERS ====================
+    private fun getFileNameFromUri(uri: Uri): String {
+        var name = "Selected File"
+        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) name = cursor.getString(idx)
+        }
+        return name
+    }
+
     private fun setupNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(notifChannelId, "Solvrik Media Tasks", NotificationManager.IMPORTANCE_LOW)
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(ch)
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
         }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
         }
     }
 
@@ -846,10 +1008,8 @@ class MainActivity : AppCompatActivity() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val builder = NotificationCompat.Builder(this, notifChannelId)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
+            .setContentTitle(title).setContentText(text)
+            .setOngoing(true).setOnlyAlertOnce(true)
             .setProgress(100, progress, progress == 0)
         nm.notify(notifId, builder.build())
     }
@@ -858,20 +1018,16 @@ class MainActivity : AppCompatActivity() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val builder = NotificationCompat.Builder(this, notifChannelId)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setAutoCancel(true)
+            .setContentTitle(title).setContentText(text).setAutoCancel(true)
         nm.notify(notifId, builder.build())
     }
 
     private fun clearNotification() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.cancel(notifId)
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(notifId)
     }
 
-    private fun getCustomFolderName(): String {
-        return getSharedPreferences("solvrik_prefs", MODE_PRIVATE).getString("save_folder", "SolvrikMedia") ?: "SolvrikMedia"
-    }
+    private fun getCustomFolderName(): String =
+        getSharedPreferences("solvrik_prefs", MODE_PRIVATE).getString("save_folder", "SolvrikMedia") ?: "SolvrikMedia"
 
     private fun getOutputDir(): File {
         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), getCustomFolderName())
@@ -886,8 +1042,7 @@ class MainActivity : AppCompatActivity() {
     private fun openSavedFile(file: File) {
         try {
             val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
-            val ext = file.extension.lowercase()
-            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, mime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -913,13 +1068,7 @@ class MainActivity : AppCompatActivity() {
             background = cardDrawable(cCard, cStroke)
             setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
-
-            addView(TextView(this@MainActivity).apply {
-                text = icon
-                textSize = 20f
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
-            })
+            addView(TextView(this@MainActivity).apply { text = icon; textSize = 20f; gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)) })
             val col = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(10) }
@@ -932,35 +1081,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun infoCard(title: String, desc: String): View {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardDrawable(cCard, cStroke)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
-            addView(TextView(this@MainActivity).apply { text = title; setTextColor(cText); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD })
-            addView(TextView(this@MainActivity).apply { text = desc; setTextColor(cMuted); textSize = 11.5f; setPadding(0, dp(3), 0, 0) })
-        }
+    private fun infoCard(title: String, desc: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = cardDrawable(cCard, cStroke)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+        addView(TextView(this@MainActivity).apply { text = title; setTextColor(cText); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD })
+        addView(TextView(this@MainActivity).apply { text = desc; setTextColor(cMuted); textSize = 11.5f; setPadding(0, dp(3), 0, 0) })
     }
 
-    private fun sectionHeading(label: String): TextView {
-        return TextView(this).apply {
-            text = label
-            setTextColor(cMuted)
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(2), dp(8), 0, dp(8))
-        }
+    private fun sectionHeading(label: String): TextView = TextView(this).apply {
+        text = label; setTextColor(cMuted); textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; setPadding(dp(2), dp(8), 0, dp(8))
     }
 
-    private fun makeBottomTab(label: String, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { onClick() }
-        }
+    private fun makeBottomTab(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); setOnClickListener { onClick() }
     }
 
     private fun highlightTab(activeBtn: Button) {
@@ -971,12 +1106,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun cardDrawable(bgColor: Int, strokeColor: Int): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(bgColor)
-            setStroke(dp(1), strokeColor)
-            cornerRadius = dp(14).toFloat()
-        }
+    private fun cardDrawable(bgColor: Int, strokeColor: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(bgColor); setStroke(dp(1), strokeColor); cornerRadius = dp(14).toFloat()
     }
 
     private fun openTelegram(username: String) {
