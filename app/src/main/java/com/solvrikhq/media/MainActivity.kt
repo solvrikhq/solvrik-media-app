@@ -64,7 +64,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var primaryFilePicker: ActivityResultLauncher<String>
     private lateinit var secondaryAudioPicker: ActivityResultLauncher<String>
 
-    // CachedThreadPool prevents single-thread deadlocks when cancelling/re-running tools
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var engineReady = false
@@ -131,8 +130,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v2.0 • Engine Ready" }
-                // Update nightly once per 24 hours in background so startup stays instant
+                mainHandler.post { engineBadge.text = "v2.1 • Engine Ready" }
                 val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
                 val lastUpd = prefs.getLong("last_yt_upd", 0L)
                 if (System.currentTimeMillis() - lastUpd > 86_400_000L) {
@@ -230,7 +228,7 @@ class MainActivity : AppCompatActivity() {
         executor.execute {
             try {
                 val devId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
-                val conn = URL("https://solvrik-core.onrender.com/api/telemetry/ping?app=media&ver=2.0.0&uid=$devId").openConnection() as HttpURLConnection
+                val conn = URL("https://solvrik-core.onrender.com/api/telemetry/ping?app=media&ver=2.1.0&uid=$devId").openConnection() as HttpURLConnection
                 conn.connectTimeout = 5000; conn.readTimeout = 5000; conn.responseCode
             } catch (_: Exception) {
             }
@@ -250,7 +248,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: SINGLE-SHOT RATE-LIMIT SAFE DOWNLOADER ====================
+    // ==================== TAB 1: SMART TV INNERTUBE DOWNLOADER (NO PO TOKEN / NO JS) ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
@@ -382,12 +380,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildSingleShotRequest(url: String): YoutubeDLRequest {
+    private fun buildTvInnertubeRequest(url: String): YoutubeDLRequest {
         val req = YoutubeDLRequest(url)
         req.addOption("--no-playlist")
         req.addOption("--no-check-certificates")
-        // Single Innertube API call avoids webpage scraping & prevents HTTP 429 rate-limit!
-        req.addOption("--extractor-args", "youtube:player_client=android_creator,mweb;player_skip=webpage,configs")
+        // 'tv' client uses Smart TV Innertube API: NO PO Token & NO JS/Deno runtime needed!
+        req.addOption("--extractor-args", "youtube:player_client=tv")
         return req
     }
 
@@ -408,7 +406,7 @@ class MainActivity : AppCompatActivity() {
                     FFmpeg.getInstance().init(applicationContext)
                     engineReady = true
                 }
-                val info = YoutubeDL.getInstance().getInfo(buildSingleShotRequest(url))
+                val info = YoutubeDL.getInstance().getInfo(buildTvInnertubeRequest(url))
                 fetchedTitle = info.title ?: "Video"
                 val durSec = info.duration
                 fetchedDuration = if (durSec > 0) "${durSec / 60}m ${durSec % 60}s" else "Ready"
@@ -452,7 +450,7 @@ class MainActivity : AppCompatActivity() {
                 val stageDir = File(cacheDir, "dl_stage").apply { if (!exists()) mkdirs() }
                 stageDir.listFiles()?.forEach { it.delete() }
 
-                val request = buildSingleShotRequest(url)
+                val request = buildTvInnertubeRequest(url)
                 request.addOption("-o", "${stageDir.absolutePath}/%(title).50s.%(ext)s")
                 if (isAudio) {
                     request.addOption("-x")
@@ -503,7 +501,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 2: ALL 16 STUDIO TOOLS (100% NATIVE MUXER COMPATIBLE) ====================
+    // ==================== TAB 2: ALL 16 STUDIO TOOLS (UNTOUCHED WORKING ENGINE) ====================
     private fun showStudioTab() {
         activeToolId = null
         highlightTab(studioTabBtn)
@@ -747,7 +745,6 @@ class MainActivity : AppCompatActivity() {
         cancelBtn: Button,
         openOutBtn: Button
     ) {
-        // Force-clean any previous stuck process so tools NEVER freeze on 2nd run!
         if (isStudioBusy) {
             try { activeFFmpegProcess?.destroyForcibly() } catch (_: Exception) {}
             isStudioBusy = false
@@ -776,7 +773,6 @@ class MainActivity : AppCompatActivity() {
                 val ts = System.currentTimeMillis() / 1000
                 val tempOutDir = File(cacheDir, "studio_out").apply { if (!exists()) mkdirs() }
 
-                // Built-in Android FFmpeg supports .ogg (libopus), .mp4 (aac/mpeg4), .mkv, .gif, .jpg!
                 val (finalName, args) = when (toolId) {
                     "v2mp3" -> "Solvrik_Audio_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-vn", "-c:a", "libopus", "-b:a", "128k")
                     "trim" -> {
@@ -935,7 +931,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== TAB 4: MENU ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
-        contentContainer.addView(infoCard("🔒 Solvrik Media v2.0", "Rate-Limit Safe YouTube Engine + All 16 Native Studio Tools."))
+        contentContainer.addView(infoCard("🔒 Solvrik Media v2.1", "Smart TV YouTube Engine + All 16 Native Studio Tools."))
 
         contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
@@ -976,7 +972,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v2.0.0: Production Release — All 16 Studio Tools + Fast YouTube Saver.")
+                        .setMessage("• $ann\n\n• Solvrik Media v2.1.0: Fixed YouTube TV Client + All 16 Studio Tools active.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
