@@ -39,8 +39,6 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import com.arthenica.ffmpegkit.FFmpegKit
-import com.arthenica.ffmpegkit.ReturnCode
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -70,7 +68,7 @@ class MainActivity : AppCompatActivity() {
     private val notifChannelId = "solvrik_media_channel"
     private val notifId = 2026
 
-    // Persistent Downloader State (Survives tab switching!)
+    // Persistent Downloader State
     private var savedUrlInput = ""
     private var fetchedTitle = ""
     private var fetchedDuration = ""
@@ -79,13 +77,12 @@ class MainActivity : AppCompatActivity() {
     private var isDownloadingNow = false
     private var lastDownloadedFile: File? = null
 
-    // Live Downloader UI Hooks
     private var liveDlProgress: ProgressBar? = null
     private var liveDlStatus: TextView? = null
     private var liveDlCancelBtn: Button? = null
     private var liveDlOpenBtn: Button? = null
 
-    // Studio Tool Workspace State
+    // Studio Workspace State
     private var activeToolId: String? = null
     private var activeToolTitle: String = ""
     private var activeToolDesc: String = ""
@@ -655,7 +652,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(4), 0, dp(14))
         })
 
-        // Step 1: Select Primary File
         val pickBtn = Button(this).apply {
             text = if (selectedFileName.isBlank()) "📂 Step 1: Choose File From Phone" else "✅ Selected: $selectedFileName"
             setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
@@ -670,7 +666,6 @@ class MainActivity : AppCompatActivity() {
         }
         wsCard.addView(pickBtn)
 
-        // Dynamic Options Inputs per Tool
         var optInput1: EditText? = null
         var optInput2: EditText? = null
 
@@ -780,7 +775,7 @@ class MainActivity : AppCompatActivity() {
                     toast("Step 2 mein song/audio select karein")
                     return@setOnClickListener
                 }
-                executeFFmpegKitTool(
+                executeNativeFFmpegTool(
                     uri = uri,
                     toolId = activeToolId ?: "",
                     p1 = optInput1?.text?.toString()?.trim() ?: "",
@@ -797,7 +792,16 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(wsCard)
     }
 
-    private fun executeFFmpegKitTool(
+    private fun findExtractedFFmpegBinary(): File? {
+        val candidates = listOf(
+            File(filesDir, "youtubedl-android/packages/ffmpeg/usr/bin/ffmpeg"),
+            File(filesDir, "youtubedl-android/ffmpeg/ffmpeg"),
+            File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        )
+        return candidates.firstOrNull { it.exists() }
+    }
+
+    private fun executeNativeFFmpegTool(
         uri: Uri,
         toolId: String,
         p1: String,
@@ -817,6 +821,15 @@ class MainActivity : AppCompatActivity() {
 
         executor.execute {
             try {
+                if (!engineReady) {
+                    YoutubeDL.getInstance().init(applicationContext)
+                    FFmpeg.getInstance().init(applicationContext)
+                    engineReady = true
+                }
+
+                val ffmpegBin = findExtractedFFmpegBinary() ?: throw Exception("FFmpeg engine not initialized yet")
+                ffmpegBin.setExecutable(true)
+
                 val in1 = copyUriToCache(uri, "in1")
                 val in2 = if (toolId == "addsong" && selectedSecondAudioUri != null) {
                     copyUriToCache(selectedSecondAudioUri!!, "in2")
@@ -825,18 +838,18 @@ class MainActivity : AppCompatActivity() {
                 val ts = System.currentTimeMillis() / 1000
                 val outDir = getOutputDir()
 
-                val (outFile, cmd) = when (toolId) {
-                    "v2mp3" -> File(outDir, "Solvrik_Audio_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -vn -ab 192k"
+                val (outFile, args) = when (toolId) {
+                    "v2mp3" -> File(outDir, "Solvrik_Audio_$ts.mp3") to listOf("-y", "-i", in1.absolutePath, "-vn", "-ab", "192k")
                     "trim" -> {
                         val s = p1.ifBlank { "0" }; val e = p2.ifBlank { "15" }
-                        File(outDir, "Solvrik_Trim_$ts.mp4") to "-y -ss $s -to $e -i \"${in1.absolutePath}\" -c copy"
+                        File(outDir, "Solvrik_Trim_$ts.mp4") to listOf("-y", "-ss", s, "-to", e, "-i", in1.absolutePath, "-c", "copy")
                     }
-                    "compress" -> File(outDir, "Solvrik_Compressed_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -vf scale=-2:720 -c:v libx264 -crf 28 -preset ultrafast -c:a aac"
-                    "mute" -> File(outDir, "Solvrik_Muted_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -an -c:v copy"
-                    "v2gif" -> File(outDir, "Solvrik_Gif_$ts.gif") to "-y -t 10 -i \"${in1.absolutePath}\" -vf fps=10,scale=360:-1:flags=lanczos"
+                    "compress" -> File(outDir, "Solvrik_Compressed_$ts.mp4") to listOf("-y", "-i", in1.absolutePath, "-vf", "scale=-2:720", "-c:v", "mpeg4", "-q:v", "8", "-c:a", "aac")
+                    "mute" -> File(outDir, "Solvrik_Muted_$ts.mp4") to listOf("-y", "-i", in1.absolutePath, "-an", "-c:v", "copy")
+                    "v2gif" -> File(outDir, "Solvrik_Gif_$ts.gif") to listOf("-y", "-t", "10", "-i", in1.absolutePath, "-vf", "fps=10,scale=360:-1:flags=lanczos")
                     "convert" -> {
                         val ext = if (p1.equals("mkv", true)) "mkv" else "mp4"
-                        File(outDir, "Solvrik_Converted_$ts.$ext") to "-y -i \"${in1.absolutePath}\" -c copy"
+                        File(outDir, "Solvrik_Converted_$ts.$ext") to listOf("-y", "-i", in1.absolutePath, "-c", "copy")
                     }
                     "ratio" -> {
                         val crop = when (p1) {
@@ -844,35 +857,48 @@ class MainActivity : AppCompatActivity() {
                             "16:9" -> "crop=iw:iw*9/16"
                             else -> "crop=ih*9/16:ih"
                         }
-                        File(outDir, "Solvrik_Crop_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -vf \"$crop\" -c:a copy"
+                        File(outDir, "Solvrik_Crop_$ts.mp4") to listOf("-y", "-i", in1.absolutePath, "-vf", crop, "-c:a", "copy")
                     }
                     "vspeed" -> {
                         val pts = when (p1) { "2.0" -> "0.5*PTS"; "0.5" -> "2.0*PTS"; else -> "0.67*PTS" }
-                        File(outDir, "Solvrik_Speed_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -filter:v \"setpts=$pts\" -an"
+                        File(outDir, "Solvrik_Speed_$ts.mp4") to listOf("-y", "-i", in1.absolutePath, "-filter:v", "setpts=$pts", "-an")
                     }
-                    "addsong" -> File(outDir, "Solvrik_WithSong_$ts.mp4") to "-y -i \"${in1.absolutePath}\" -i \"${in2?.absolutePath}\" -map 0:v:0 -map 1:a:0 -c:v copy -shortest"
-                    "thumb" -> File(outDir, "Solvrik_Frame_$ts.jpg") to "-y -i \"${in1.absolutePath}\" -ss 00:00:01 -vframes 1"
-                    "a2voice" -> File(outDir, "Solvrik_Voice_$ts.ogg") to "-y -i \"${in1.absolutePath}\" -c:a libopus -b:a 64k"
-                    "voice2mp3" -> File(outDir, "Solvrik_MP3_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -ab 192k"
-                    "lofi" -> File(outDir, "Solvrik_LoFi_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -af \"asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4\""
+                    "addsong" -> File(outDir, "Solvrik_WithSong_$ts.mp4") to listOf("-y", "-i", in1.absolutePath, "-i", in2!!.absolutePath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-shortest")
+                    "thumb" -> File(outDir, "Solvrik_Frame_$ts.jpg") to listOf("-y", "-i", in1.absolutePath, "-ss", "00:00:01", "-vframes", "1")
+                    "a2voice" -> File(outDir, "Solvrik_Voice_$ts.ogg") to listOf("-y", "-i", in1.absolutePath, "-c:a", "libopus", "-b:a", "64k")
+                    "voice2mp3" -> File(outDir, "Solvrik_MP3_$ts.mp3") to listOf("-y", "-i", in1.absolutePath, "-ab", "192k")
+                    "lofi" -> File(outDir, "Solvrik_LoFi_$ts.mp3") to listOf("-y", "-i", in1.absolutePath, "-af", "asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4")
                     "aspeed" -> {
                         val spd = p1.toDoubleOrNull()?.coerceIn(0.5, 2.0) ?: 1.5
-                        File(outDir, "Solvrik_FastAudio_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -af \"atempo=$spd\""
+                        File(outDir, "Solvrik_FastAudio_$ts.mp3") to listOf("-y", "-i", in1.absolutePath, "-af", "atempo=$spd")
                     }
-                    "boost" -> File(outDir, "Solvrik_Boosted_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -af \"volume=2.0\""
+                    "boost" -> File(outDir, "Solvrik_Boosted_$ts.mp3") to listOf("-y", "-i", in1.absolutePath, "-af", "volume=2.0")
                     "mp3tag" -> {
-                        val title = p1.ifBlank { "Solvrik Track" }.replace("\"", "")
-                        val artist = p2.ifBlank { "Solvrik Media" }.replace("\"", "")
-                        File(outDir, "Solvrik_Tagged_$ts.mp3") to "-y -i \"${in1.absolutePath}\" -c copy -metadata title=\"$title\" -metadata artist=\"$artist\""
+                        val title = p1.ifBlank { "Solvrik Track" }
+                        val artist = p2.ifBlank { "Solvrik Media" }
+                        File(outDir, "Solvrik_Tagged_$ts.mp3") to listOf("-y", "-i", in1.absolutePath, "-c", "copy", "-metadata", "title=$title", "-metadata", "artist=$artist")
                     }
-                    else -> File(outDir, "Solvrik_Out_$ts.mp4") to "-y -i \"${in1.absolutePath}\""
+                    else -> File(outDir, "Solvrik_Out_$ts.mp4") to listOf("-y", "-i", in1.absolutePath)
                 }
 
-                val session = FFmpegKit.execute("$cmd \"${outFile.absolutePath}\"")
+                val cmdList = mutableListOf(ffmpegBin.absolutePath)
+                cmdList.addAll(args)
+                cmdList.add(outFile.absolutePath)
+
+                val pb = ProcessBuilder(cmdList)
+                val libDirs = listOf(
+                    File(filesDir, "youtubedl-android/packages/ffmpeg/usr/lib").absolutePath,
+                    applicationInfo.nativeLibraryDir
+                ).joinToString(":")
+                pb.environment()["LD_LIBRARY_PATH"] = libDirs
+                pb.redirectErrorStream(true)
+                val proc = pb.start()
+                val logOut = proc.inputStream.bufferedReader().readText()
+                val exit = proc.waitFor()
                 in1.delete()
                 in2?.delete()
 
-                val ok = ReturnCode.isSuccess(session.returnCode) && outFile.exists()
+                val ok = exit == 0 && outFile.exists()
                 if (ok) scanMediaFile(outFile)
 
                 mainHandler.post {
@@ -886,7 +912,7 @@ class MainActivity : AppCompatActivity() {
                         openOutBtn.setOnClickListener { openSavedFile(outFile) }
                     } else {
                         statusTxt.setTextColor(Color.parseColor("#EF4444"))
-                        statusTxt.text = "❌ Failed: ${session.failStackTrace?.take(120) ?: "Unsupported file"}"
+                        statusTxt.text = "❌ Error ($exit): ${logOut.takeLast(120)}"
                         clearNotification()
                     }
                 }
