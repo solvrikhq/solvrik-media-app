@@ -20,7 +20,6 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.InputType
@@ -70,7 +69,7 @@ class MainActivity : AppCompatActivity() {
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val currentMediaVersionCode = 13
+    private val currentMediaVersionCode = 14
     private val storeJsonUrl = "https://solvrikhq.github.io/store.json"
     private var engineReady = false
     @Volatile private var isDlBusy = false
@@ -87,11 +86,10 @@ class MainActivity : AppCompatActivity() {
     private var fetchedChannel = ""
     private var fetchedDuration = ""
     private var fetchedTypeBadge = "🎬 Video"
-    private var dlStatusMessage = "Link paste karke 'Fetch Quality' dabayein"
+    private var dlStatusMessage = "Link paste karke 'Fetch Details & Size' dabayein"
     private var dlProgressPct = 0
     private var lastDownloadedFile: File? = null
 
-    // Quality Label -> Triple(StreamOrFormat, Ext, SizeLabel)
     private var resolvedStreams = linkedMapOf<String, Triple<String, String, String>>()
     private var isDirectStreamMode = false
 
@@ -143,7 +141,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v2.3 • Fast Hybrid Ready" }
+                mainHandler.post { engineBadge.text = "v2.3.1 • Fast Hybrid Ready" }
                 val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
                 val lastUpd = prefs.getLong("last_yt_upd", 0L)
                 if (System.currentTimeMillis() - lastUpd > 86_400_000L) {
@@ -248,7 +246,7 @@ class MainActivity : AppCompatActivity() {
                     val app = apps.getJSONObject(i)
                     if (app.optString("packageName") == packageName) {
                         val remoteCode = app.optInt("versionCode", currentMediaVersionCode)
-                        val remoteVer = app.optString("versionName", "2.3.0")
+                        val remoteVer = app.optString("versionName", "2.3.1")
                         val apkUrl = app.optString("apkUrl", "")
                         if (remoteCode > currentMediaVersionCode && apkUrl.isNotBlank()) {
                             mainHandler.post {
@@ -284,7 +282,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: FAST PARALLEL DOWNLOADER WITH FULL DETAILS ====================
+    // ==================== TAB 1: FAST PARALLEL DOWNLOADER ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
@@ -398,7 +396,6 @@ class MainActivity : AppCompatActivity() {
         return String.format("~%.1f MB", mb)
     }
 
-    // Parallel race across Piped mirror nodes for ultra-fast metadata + size lookup
     private fun fetchViaParallelMirrors(videoId: String): Boolean {
         val nodes = listOf(
             "https://pipedapi.kavin.rocks",
@@ -480,7 +477,6 @@ class MainActivity : AppCompatActivity() {
         resultBox.removeAllViews()
         resultBox.visibility = View.VISIBLE
 
-        // Rich Metadata Summary Card
         val infoBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardDrawable(cInput, cStroke)
@@ -553,10 +549,8 @@ class MainActivity : AppCompatActivity() {
         executor.execute {
             try {
                 val vidId = extractYouTubeVideoId(url)
-                // Fast parallel mirror lookup first for YouTube links (gives exact MB size & channel in ~1-2s!)
                 var ok = (vidId != null && fetchViaParallelMirrors(vidId))
 
-                // Fallback to native yt-dlp for Instagram Reels, Facebook, X, or if mirror busy
                 if (!ok) {
                     if (!engineReady) {
                         YoutubeDL.getInstance().init(applicationContext)
@@ -620,10 +614,6 @@ class MainActivity : AppCompatActivity() {
         showProgressNotification("Solvrik Media", "Downloading...", 0)
 
         executor.execute {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SolvrikMedia::DlWakeLock").apply {
-                acquire(20 * 60 * 1000L)
-            }
             try {
                 val safeName = title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(45).ifBlank { "Solvrik_Media_${System.currentTimeMillis() / 1000}" } + ".$ext"
                 val stageFile = File(cacheDir, safeName)
@@ -695,8 +685,6 @@ class MainActivity : AppCompatActivity() {
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
                 }
-            } finally {
-                if (wakeLock.isHeld) wakeLock.release()
             }
         }
     }
@@ -713,10 +701,6 @@ class MainActivity : AppCompatActivity() {
         showProgressNotification("Solvrik Media", "Starting download...", 0)
 
         executor.execute {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SolvrikMedia::YtWakeLock").apply {
-                acquire(20 * 60 * 1000L)
-            }
             try {
                 val stageDir = File(cacheDir, "dl_stage").apply { if (!exists()) mkdirs() }
                 stageDir.listFiles()?.forEach { it.delete() }
@@ -763,8 +747,6 @@ class MainActivity : AppCompatActivity() {
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
                 }
-            } finally {
-                if (wakeLock.isHeld) wakeLock.release()
             }
         }
     }
@@ -1131,7 +1113,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== SCOPED-STORAGE SAFE EXPORT TO DOWNLOADS ====================
     private fun exportToDownloads(sourceFile: File, displayName: String): File {
         val folder = getCustomFolderName()
         val ext = displayName.substringAfterLast('.', "").lowercase()
@@ -1196,7 +1177,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 4: MENU WITH SOLVRIK STORE + ALL ECOSYSTEM APPS ====================
+    // ==================== TAB 4: MENU ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
 
@@ -1300,7 +1281,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v2.3.0: Fast Mirror Lookup + File Size & Duration Preview + Auto-Update Popup.")
+                        .setMessage("• $ann\n\n• Solvrik Media v2.3.1: Crash-free fast downloads + all 16 Studio tools.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
