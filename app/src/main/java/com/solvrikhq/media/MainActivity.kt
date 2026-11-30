@@ -68,8 +68,14 @@ class MainActivity : AppCompatActivity() {
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val currentMediaVersionCode = 16
+    private val currentMediaVersionCode = 17
+    private val currentVersionLabel = "v2.4.2"
     private val storeJsonUrl = "https://solvrikhq.github.io/store.json"
+    private val storePwaUrl = "https://solvrikhq.github.io/app.html"
+    private val websiteUrl = "https://solvrikhq.github.io/"
+    private val mediaPwaUrl = "https://solvrikhq.github.io/media.html"
+    private val studioWebUrl = "https://solvrikhq.github.io/studio.html"
+
     private var engineReady = false
     @Volatile private var isDlBusy = false
     @Volatile private var isStudioBusy = false
@@ -142,7 +148,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v2.4.1 • Engine Ready" }
+                mainHandler.post { engineBadge.text = "$currentVersionLabel • Engine Ready" }
                 val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
                 val lastUpd = prefs.getLong("last_yt_upd", 0L)
                 if (System.currentTimeMillis() - lastUpd > 86_400_000L) {
@@ -245,9 +251,9 @@ class MainActivity : AppCompatActivity() {
                 val apps = json.optJSONArray("apps") ?: return@execute
                 for (i in 0 until apps.length()) {
                     val app = apps.getJSONObject(i)
-                    if (app.optString("packageName") == packageName) {
+                    if (app.optString("packageName") == packageName || app.optString("id") == "media") {
                         val remoteCode = app.optInt("versionCode", currentMediaVersionCode)
-                        val remoteVer = app.optString("versionName", "2.4.1")
+                        val remoteVer = app.optString("versionName", currentVersionLabel.removePrefix("v"))
                         val apkUrl = app.optString("apkUrl", "")
                         if (remoteCode > currentMediaVersionCode && apkUrl.isNotBlank()) {
                             mainHandler.post {
@@ -614,32 +620,34 @@ class MainActivity : AppCompatActivity() {
         showProgressNotification("Solvrik Media", "Downloading...", 0)
 
         executor.execute {
+            var inputStream: java.io.InputStream? = null
+            var outputStream: FileOutputStream? = null
+            var stageFile: File? = null
             try {
                 val safeName = title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(45).ifBlank { "Solvrik_Media_${System.currentTimeMillis() / 1000}" } + ".$ext"
-                val stageFile = File(cacheDir, safeName)
+                stageFile = File(cacheDir, safeName)
                 if (stageFile.exists()) stageFile.delete()
 
                 val conn = URL(streamUrl).openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = true
                 conn.connectTimeout = 15000
-                conn.readTimeout = 30000
+                conn.readTimeout = 25000
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0")
                 conn.connect()
 
                 val total = conn.contentLengthLong
-                val input = conn.inputStream
-                val output = FileOutputStream(stageFile)
+                inputStream = conn.inputStream
+                outputStream = FileOutputStream(stageFile)
                 val buf = ByteArray(16384)
                 var read: Int
                 var dl = 0L
                 var lastUiUpdate = 0L
 
-                while (input.read(buf).also { read = it } != -1) {
+                while (inputStream.read(buf).also { read = it } != -1) {
                     if (cancelDirectDl.get()) {
-                        output.close(); input.close(); stageFile.delete()
                         throw Exception("Cancelled by user")
                     }
-                    output.write(buf, 0, read)
+                    outputStream.write(buf, 0, read)
                     dl += read
                     val now = System.currentTimeMillis()
                     if (now - lastUiUpdate > 300) {
@@ -659,7 +667,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                output.flush(); output.close(); input.close()
+                outputStream.flush()
+                outputStream.close(); outputStream = null
+                inputStream.close(); inputStream = null
 
                 if (ext == "apk") {
                     mainHandler.post {
@@ -687,6 +697,9 @@ class MainActivity : AppCompatActivity() {
                     liveDlOpenBtn?.setOnClickListener { openSavedFile(savedFile) }
                 }
             } catch (t: Throwable) {
+                try { outputStream?.close() } catch (_: Throwable) {}
+                try { inputStream?.close() } catch (_: Throwable) {}
+                try { stageFile?.delete() } catch (_: Throwable) {}
                 mainHandler.post {
                     isDlBusy = false
                     dlStatusMessage = "❌ ${t.message?.take(120) ?: "Failed"}"
@@ -769,14 +782,14 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(sectionHeading("🎬 VIDEO STUDIO (10 ON-DEVICE TOOLS)"))
         val videoTools = listOf(
             ToolItem("v2mp3", "🎵", "Video → Audio", "Extract HD Opus/OGG", "video/*"),
-            ToolItem("trim", "✂️", "Trim / Cutter", "Cut video preset clip", "video/*"),
-            ToolItem("compress", "📦", "Compress Video", "720p / 480p size saver", "video/*"),
+            ToolItem("trim", "✂️", "Trim / Cutter", "15s / 30s / 60s / Custom", "video/*"),
+            ToolItem("compress", "📦", "Compress Video", "720p / 480p / 360p / 240p", "video/*"),
             ToolItem("mute", "🔇", "Mute Video", "Remove audio", "video/*"),
             ToolItem("v2gif", "🎞️", "Video → GIF", "10s smooth GIF", "video/*"),
-            ToolItem("convert", "🔄", "Format Convert", "MP4 / MKV switch", "video/*"),
-            ToolItem("ratio", "📐", "Crop Ratio", "9:16, 1:1, 16:9", "video/*"),
-            ToolItem("vspeed", "⚡", "Video Speed", "0.5x / 1.5x / 2.0x", "video/*"),
-            ToolItem("addsong", "🎶", "Add Song", "Mix audio + video", "video/*"),
+            ToolItem("convert", "🔄", "Format Convert", "MP4 / MKV / Rotate", "video/*"),
+            ToolItem("ratio", "📐", "Crop Ratio", "9:16, 16:9, 1:1, 4:5, 4:3", "video/*"),
+            ToolItem("vspeed", "⚡", "Video Speed", "0.5x to 2.0x speed", "video/*"),
+            ToolItem("addsong", "🎶", "Add Song", "Mix or Replace audio", "video/*"),
             ToolItem("thumb", "🖼️", "Extract Frame", "Save HD JPG photo", "video/*")
         )
         addTwoColumnToolGrid(videoTools)
@@ -785,9 +798,9 @@ class MainActivity : AppCompatActivity() {
         val audioTools = listOf(
             ToolItem("a2voice", "🎙️", "Audio → Voice", "OGG voice note", "audio/*"),
             ToolItem("voice2mp3", "🎵", "Voice → Audio", "Convert to HD OGG", "audio/*"),
-            ToolItem("lofi", "🎧", "Slowed+Reverb", "Lo-Fi chill FX", "audio/*"),
-            ToolItem("aspeed", "⚡", "Audio Speed", "0.8x / 1.25x / 1.5x", "audio/*"),
-            ToolItem("boost", "🔊", "Volume Boost", "+150% / +200% / +300%", "audio/*"),
+            ToolItem("lofi", "🎧", "Slowed+Reverb", "Lo-Fi / Deep / Chill", "audio/*"),
+            ToolItem("aspeed", "⚡", "Audio Speed", "0.5x to 2.0x speed", "audio/*"),
+            ToolItem("boost", "🔊", "Volume Boost", "+150% to +400% boost", "audio/*"),
             ToolItem("mp3tag", "🏷️", "Audio Tag Edit", "Title & Artist", "audio/*")
         )
         addTwoColumnToolGrid(audioTools)
@@ -841,6 +854,8 @@ class MainActivity : AppCompatActivity() {
             "vspeed" -> "1.5"
             "aspeed" -> "1.5"
             "boost" -> "2.0"
+            "lofi" -> "0.85"
+            "addsong" -> "replace"
             else -> ""
         }
         chosenOption2 = ""
@@ -853,7 +868,7 @@ class MainActivity : AppCompatActivity() {
         })
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
         }
         for ((idx, pair) in choices.withIndex()) {
             val (btnText, value) = pair
@@ -861,7 +876,7 @@ class MainActivity : AppCompatActivity() {
             row.addView(Button(this).apply {
                 text = btnText
                 setTextColor(if (isSelected) Color.WHITE else cText)
-                textSize = 11.5f
+                textSize = 11f
                 typeface = Typeface.DEFAULT_BOLD
                 background = GradientDrawable().apply {
                     setColor(if (isSelected) Color.parseColor("#2563EB") else cInput)
@@ -869,7 +884,7 @@ class MainActivity : AppCompatActivity() {
                     cornerRadius = dp(9).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx > 0) marginStart = dp(5)
+                    if (idx > 0) marginStart = dp(4)
                 }
                 setOnClickListener {
                     chosenOption1 = value
@@ -922,13 +937,22 @@ class MainActivity : AppCompatActivity() {
         var optInput2: EditText? = null
 
         when (activeToolId) {
-            "trim" -> addChoiceChipsRow(wsCard, "Step 2: Choose Clip Duration", listOf("0s – 15s" to "0-15", "0s – 30s" to "0-30", "0s – 60s" to "0-60"))
-            "compress" -> addChoiceChipsRow(wsCard, "Step 2: Choose Compression Quality", listOf("720p HD" to "720", "480p Light" to "480", "360p Mini" to "360"))
-            "ratio" -> addChoiceChipsRow(wsCard, "Step 2: Choose Aspect Ratio", listOf("9:16 Reels" to "9:16", "1:1 Square" to "1:1", "16:9 YT" to "16:9"))
-            "convert" -> addChoiceChipsRow(wsCard, "Step 2: Choose Output Format", listOf("MP4 Video" to "mp4", "MKV Video" to "mkv"))
-            "vspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Video Speed", listOf("0.5x Slow" to "0.5", "1.5x Fast" to "1.5", "2.0x Turbo" to "2.0"))
-            "aspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Audio Speed", listOf("0.8x Slow" to "0.8", "1.25x Fast" to "1.25", "1.5x Lecture" to "1.5"))
-            "boost" -> addChoiceChipsRow(wsCard, "Step 2: Choose Volume Boost", listOf("+150%" to "1.5", "+200%" to "2.0", "+300%" to "3.0"))
+            "trim" -> {
+                addChoiceChipsRow(wsCard, "Step 2: Choose Clip Duration", listOf("0s–15s" to "0-15", "0s–30s" to "0-30", "0s–60s" to "0-60"))
+                optInput1 = EditText(this).apply {
+                    hint = "Custom seconds (e.g. 25)"
+                    setTextColor(cText); setHintTextColor(cMuted); background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+                }
+                wsCard.addView(optInput1)
+            }
+            "compress" -> addChoiceChipsRow(wsCard, "Step 2: Choose Quality", listOf("720p" to "720", "480p" to "480", "360p" to "360", "240p" to "240"))
+            "ratio" -> addChoiceChipsRow(wsCard, "Step 2: Choose Aspect Ratio", listOf("9:16" to "9:16", "16:9" to "16:9", "1:1" to "1:1", "4:5" to "4:5", "4:3" to "4:3"))
+            "convert" -> addChoiceChipsRow(wsCard, "Step 2: Format / Rotate", listOf("MP4" to "mp4", "MKV" to "mkv", "Rot 90°" to "rot90", "Rot 180°" to "rot180"))
+            "vspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Speed", listOf("0.5x" to "0.5", "0.75x" to "0.75", "1.25x" to "1.25", "1.5x" to "1.5", "2.0x" to "2.0"))
+            "aspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Speed", listOf("0.5x" to "0.5", "0.8x" to "0.8", "1.25x" to "1.25", "1.5x" to "1.5", "2.0x" to "2.0"))
+            "boost" -> addChoiceChipsRow(wsCard, "Step 2: Volume Boost", listOf("+150%" to "1.5", "+200%" to "2.0", "+300%" to "3.0", "+400%" to "4.0"))
+            "lofi" -> addChoiceChipsRow(wsCard, "Step 2: Lo-Fi Tempo", listOf("Lo-Fi 0.85x" to "0.85", "Deep 0.75x" to "0.75", "Chill 0.90x" to "0.90"))
             "mp3tag" -> {
                 optInput1 = EditText(this).apply {
                     hint = "Song Title"; setText("Solvrik Track")
@@ -943,8 +967,9 @@ class MainActivity : AppCompatActivity() {
                 wsCard.addView(optInput1); wsCard.addView(optInput2)
             }
             "addsong" -> {
+                addChoiceChipsRow(wsCard, "Step 2: Audio Mode", listOf("Replace" to "replace", "Mix" to "mix"))
                 val pickAudioBtn = Button(this).apply {
-                    text = if (selectedSecondAudioName.isBlank()) "🎵 Step 2: Choose Song / Audio" else "✅ Song: $selectedSecondAudioName"
+                    text = if (selectedSecondAudioName.isBlank()) "🎵 Step 3: Choose Song / Audio" else "✅ Song: $selectedSecondAudioName"
                     setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
                     background = GradientDrawable().apply {
                         setColor(if (selectedSecondAudioName.isBlank()) Color.parseColor("#3B82F6") else Color.parseColor("#0D9488"))
@@ -987,8 +1012,13 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             setOnClickListener {
                 val uri = selectedFileUri ?: run { toast("Pehle Step 1 mein file select karein"); return@setOnClickListener }
-                if (activeToolId == "addsong" && selectedSecondAudioUri == null) { toast("Step 2 mein song/audio select karein"); return@setOnClickListener }
-                val p1 = optInput1?.text?.toString()?.trim() ?: chosenOption1
+                if (activeToolId == "addsong" && selectedSecondAudioUri == null) { toast("Step 3 mein song/audio select karein"); return@setOnClickListener }
+                val customTrim = optInput1?.text?.toString()?.trim() ?: ""
+                val p1 = if (activeToolId == "trim" && customTrim.toIntOrNull() != null && customTrim.toInt() > 0) {
+                    "0-${customTrim.toInt()}"
+                } else {
+                    optInput1?.text?.toString()?.trim()?.takeIf { activeToolId == "mp3tag" } ?: chosenOption1
+                }
                 val p2 = optInput2?.text?.toString()?.trim() ?: chosenOption2
                 executeNativeFFmpegTool(uri, activeToolId ?: "", p1, p2, statusTxt, cancelStudioBtn, openOutBtn)
             }
@@ -1063,22 +1093,49 @@ class MainActivity : AppCompatActivity() {
                     "mute" -> "Solvrik_Muted_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-an", "-c:v", "copy")
                     "v2gif" -> "Solvrik_Gif_$ts.gif" to listOf("-y", "-t", "10", "-i", in1.absolutePath, "-vf", "fps=10,scale=360:-1:flags=lanczos")
                     "convert" -> {
-                        val ext = if (p1.equals("mkv", true)) "mkv" else "mp4"
-                        "Solvrik_Converted_$ts.$ext" to listOf("-y", "-i", in1.absolutePath, "-c", "copy")
+                        when (p1) {
+                            "mkv" -> "Solvrik_Converted_$ts.mkv" to listOf("-y", "-i", in1.absolutePath, "-c", "copy")
+                            "rot90" -> "Solvrik_Rot90_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-vf", "transpose=1", "-c:a", "copy")
+                            "rot180" -> "Solvrik_Rot180_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-vf", "transpose=1,transpose=1", "-c:a", "copy")
+                            else -> "Solvrik_Converted_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-c", "copy")
+                        }
                     }
                     "ratio" -> {
-                        val crop = when (p1) { "1:1" -> "crop=min(iw\\,ih):min(iw\\,ih)"; "16:9" -> "crop=iw:iw*9/16"; else -> "crop=ih*9/16:ih" }
+                        val crop = when (p1) {
+                            "1:1" -> "crop=min(iw\\,ih):min(iw\\,ih)"
+                            "16:9" -> "crop=iw:iw*9/16"
+                            "4:5" -> "crop=ih*4/5:ih"
+                            "4:3" -> "crop=ih*4/3:ih"
+                            else -> "crop=ih*9/16:ih"
+                        }
                         "Solvrik_Crop_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-vf", crop, "-c:a", "copy")
                     }
                     "vspeed" -> {
-                        val pts = when (p1) { "2.0" -> "0.5*PTS"; "0.5" -> "2.0*PTS"; else -> "0.67*PTS" }
+                        val spd = p1.toDoubleOrNull()?.coerceIn(0.5, 2.0) ?: 1.5
+                        val pts = String.format("%.4f*PTS", 1.0 / spd)
                         "Solvrik_Speed_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-filter:v", "setpts=$pts", "-an")
                     }
-                    "addsong" -> "Solvrik_WithSong_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-i", in2!!.absolutePath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest")
+                    "addsong" -> {
+                        if (chosenOption1 == "mix") {
+                            "Solvrik_MixedSong_$ts.mp4" to listOf(
+                                "-y", "-i", in1.absolutePath, "-i", in2!!.absolutePath,
+                                "-filter_complex", "[0:a][1:a]amix=inputs=2:duration=shortest[aout]",
+                                "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-shortest"
+                            )
+                        } else {
+                            "Solvrik_WithSong_$ts.mp4" to listOf(
+                                "-y", "-i", in1.absolutePath, "-i", in2!!.absolutePath,
+                                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest"
+                            )
+                        }
+                    }
                     "thumb" -> "Solvrik_Frame_$ts.jpg" to listOf("-y", "-i", in1.absolutePath, "-ss", "00:00:01", "-vframes", "1")
                     "a2voice" -> "Solvrik_Voice_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-c:a", "libopus", "-b:a", "64k")
                     "voice2mp3" -> "Solvrik_Audio_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-c:a", "libopus", "-b:a", "128k")
-                    "lofi" -> "Solvrik_LoFi_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.4", "-c:a", "libopus", "-b:a", "128k")
+                    "lofi" -> {
+                        val rate = p1.toDoubleOrNull()?.coerceIn(0.6, 1.0) ?: 0.85
+                        "Solvrik_LoFi_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "asetrate=44100*$rate,aresample=44100,aecho=0.8:0.88:60:0.4", "-c:a", "libopus", "-b:a", "128k")
+                    }
                     "aspeed" -> {
                         val spd = p1.toDoubleOrNull()?.coerceIn(0.5, 2.0) ?: 1.5
                         "Solvrik_FastAudio_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "atempo=$spd", "-c:a", "libopus", "-b:a", "128k")
@@ -1210,44 +1267,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 4: MENU ====================
+    // ==================== TAB 4: MENU (STORE APK REMOVED + ECOSYSTEM SYNCED) ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
 
-        contentContainer.addView(sectionHeading("SOLVRIK STORE (OFFICIAL HUB)"))
-        val storeInstalled = try { packageManager.getPackageInfo("com.solvrikhq.store", 0); true } catch (_: Throwable) { false }
+        contentContainer.addView(sectionHeading("SOLVRIK STORE PWA & WEBSITE"))
         contentContainer.addView(menuAppBox(
             icon = "🏪",
-            title = "Solvrik Store",
-            sub = if (storeInstalled) "Installed • Official App Hub & Auto-Updates" else "Install Official Hub for all Solvrik Apps & Updates",
-            btnText = if (storeInstalled) "▶️ Open Solvrik Store" else "⬇️ Download Solvrik Store APK",
+            title = "Solvrik Store PWA",
+            sub = "Installable Web Hub • Apps, PWAs, Mini Apps & Updates",
+            btnText = "🏪 Open Solvrik Store PWA",
             btnColor = "#2563EB"
-        ) {
-            val launch = packageManager.getLaunchIntentForPackage("com.solvrikhq.store")
-            if (launch != null) {
-                startActivity(launch)
-            } else {
-                showDownloaderTab()
-                startDirectStreamDownload("Solvrik-Store", "https://github.com/solvrikhq/solvrik-app/releases/latest/download/Solvrik-Store.apk", "apk")
-            }
-        })
-
-        contentContainer.addView(sectionHeading("MORE SOLVRIK APPS"))
-        contentContainer.addView(menuAppBox(
-            icon = "🧰",
-            title = "Solvrik ToolBox",
-            sub = "165+ Student, PDF & Photo Utilities • APK Coming Soon",
-            btnText = "⏳ Coming Soon (Use Web / Bot)",
-            btnColor = "#D97706"
-        ) { openUrl("https://solvrikhq.github.io/studio.html") })
+        ) { openUrl(storePwaUrl) })
 
         contentContainer.addView(menuAppBox(
-            icon = "📚",
-            title = "Solvrik Notes",
-            sub = "All-India Boards, JEE & NEET Study Hub • APK Coming Soon",
-            btnText = "⏳ Coming Soon (Open Notes Bot)",
-            btnColor = "#D97706"
-        ) { openTelegram("SolvrikNotesBot") })
+            icon = "🌐",
+            title = "Solvrik Ki Duniya (Website)",
+            sub = "Official Website & Custom Bot/App/Web Orders",
+            btnText = "🌐 Open Official Website",
+            btnColor = "#10B981"
+        ) { openUrl(websiteUrl) })
+
+        contentContainer.addView(sectionHeading("SOLVRIK BOTS & WEB STUDIO"))
+        contentContainer.addView(toolRow("🧰", "Solvrik ToolBox Bot", "@SolvrikToolsBot • 165+ Instant Utilities") { openTelegram("SolvrikToolsBot") })
+        contentContainer.addView(toolRow("🎬", "Solvrik Media Bot", "@SolvrikMediaBot • Reels, Shorts & Audio") { openTelegram("SolvrikMediaBot") })
+        contentContainer.addView(toolRow("📚", "Solvrik Notes Bot", "@SolvrikNotesBot • All-India Boards & JEE/NEET") { openTelegram("SolvrikNotesBot") })
+        contentContainer.addView(toolRow("🎨", "Exam Photo & Doc Web Tool", "Exact KB Resize, Passport & QR Generator") { openUrl(studioWebUrl) })
 
         contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
@@ -1271,10 +1316,11 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        contentContainer.addView(sectionHeading("SUPPORT & OFFICIAL LINKS"))
-        contentContainer.addView(toolRow("💬", "Support Desk", "@SolvrikSupportBot") { openTelegram("SolvrikSupportBot") })
+        contentContainer.addView(sectionHeading("OFFICIAL CHANNELS & SUPPORT"))
+        contentContainer.addView(toolRow("💬", "Support & Order Desk", "@SolvrikSupportBot") { openTelegram("SolvrikSupportBot") })
         contentContainer.addView(toolRow("📢", "Official Channel", "@SolvrikHQ") { openTelegram("SolvrikHQ") })
-        contentContainer.addView(toolRow("🌐", "Solvrik Web", "solvrikhq.github.io") { openUrl("https://solvrikhq.github.io/") })
+        contentContainer.addView(toolRow("📸", "Instagram", "@solvrik.hq") { openUrl("https://www.instagram.com/solvrik.hq/") })
+        contentContainer.addView(toolRow("▶️", "YouTube Shorts", "@SolvrikHQ") { openUrl("https://www.youtube.com/@SolvrikHQ") })
     }
 
     private fun menuAppBox(icon: String, title: String, sub: String, btnText: String, btnColor: String, onClick: () -> Unit): View {
@@ -1314,7 +1360,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v2.4.1: Direct In-App Updates + 1-Tap Choice Chips.")
+                        .setMessage("• $ann\n\n• Solvrik Media $currentVersionLabel: Store PWA Synced + 16 Studio Tools.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Throwable) { mainHandler.post { toast("Notifications load nahi ho payi") } }
