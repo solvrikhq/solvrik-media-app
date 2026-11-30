@@ -2,7 +2,6 @@ package com.solvrikhq.media
 
 import android.Manifest
 import android.app.AlertDialog
-import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ClipboardManager
@@ -69,7 +68,7 @@ class MainActivity : AppCompatActivity() {
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val currentMediaVersionCode = 15
+    private val currentMediaVersionCode = 16
     private val storeJsonUrl = "https://solvrikhq.github.io/store.json"
     private var engineReady = false
     @Volatile private var isDlBusy = false
@@ -98,7 +97,7 @@ class MainActivity : AppCompatActivity() {
     private var liveDlCancelBtn: Button? = null
     private var liveDlOpenBtn: Button? = null
 
-    // Studio Workspace State (1-Tap Choice Chips — Zero Typing Needed!)
+    // Studio Workspace State
     private var activeToolId: String? = null
     private var activeToolTitle: String = ""
     private var activeToolDesc: String = ""
@@ -143,7 +142,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v2.4 • Engine Ready" }
+                mainHandler.post { engineBadge.text = "v2.4.1 • Engine Ready" }
                 val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
                 val lastUpd = prefs.getLong("last_yt_upd", 0L)
                 if (System.currentTimeMillis() - lastUpd > 86_400_000L) {
@@ -248,15 +247,16 @@ class MainActivity : AppCompatActivity() {
                     val app = apps.getJSONObject(i)
                     if (app.optString("packageName") == packageName) {
                         val remoteCode = app.optInt("versionCode", currentMediaVersionCode)
-                        val remoteVer = app.optString("versionName", "2.4.0")
+                        val remoteVer = app.optString("versionName", "2.4.1")
                         val apkUrl = app.optString("apkUrl", "")
                         if (remoteCode > currentMediaVersionCode && apkUrl.isNotBlank()) {
                             mainHandler.post {
                                 AlertDialog.Builder(this)
                                     .setTitle("🚀 Solvrik Media Update (v$remoteVer)")
-                                    .setMessage("Solvrik Media ka naya update (v$remoteVer) aa gaya hai! System Download Manager se seedha update karein.")
+                                    .setMessage("Solvrik Media ka naya update (v$remoteVer) aa gaya hai! Direct download karke install karein.")
                                     .setPositiveButton("⬇️ Update Now") { _, _ ->
-                                        enqueueSystemApkDownload("Solvrik-Media-v$remoteVer.apk", apkUrl)
+                                        showDownloaderTab()
+                                        startDirectStreamDownload("Solvrik-Media-v$remoteVer", apkUrl, "apk")
                                     }
                                     .setNegativeButton("Later", null)
                                     .show()
@@ -267,23 +267,6 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Throwable) {
             }
-        }
-    }
-
-    private fun enqueueSystemApkDownload(fileName: String, apkUrl: String) {
-        try {
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val req = DownloadManager.Request(Uri.parse(apkUrl)).apply {
-                setTitle(fileName)
-                setDescription("Solvrik Official Update")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                setMimeType("application/vnd.android.package-archive")
-            }
-            dm.enqueue(req)
-            toast("⬇️ Downloading in notification bar! Complete hote hi tap karke Install karein.")
-        } catch (_: Throwable) {
-            openUrl(apkUrl)
         }
     }
 
@@ -651,7 +634,7 @@ class MainActivity : AppCompatActivity() {
                 var dl = 0L
                 var lastUiUpdate = 0L
 
-                while (input.read(buf).also { read = it } != -1) {
+                while (input.read(buffer = buf).also { read = it } != -1) {
                     if (cancelDirectDl.get()) {
                         output.close(); input.close(); stageFile.delete()
                         throw Exception("Cancelled by user")
@@ -677,6 +660,17 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 output.flush(); output.close(); input.close()
+
+                if (ext == "apk") {
+                    mainHandler.post {
+                        isDlBusy = false; dlProgressPct = 100; liveDlCancelBtn?.visibility = View.GONE
+                        dlStatusMessage = "✅ Opening Installer..."
+                        liveDlStatus?.setTextColor(Color.parseColor("#10B981")); liveDlStatus?.text = dlStatusMessage
+                        clearNotification()
+                        openSavedFile(stageFile)
+                    }
+                    return@execute
+                }
 
                 val savedFile = exportToDownloads(stageFile, safeName)
                 stageFile.delete()
@@ -766,7 +760,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 2: STUDIO WITH 1-TAP CHOICE CHIPS (ZERO TYPING) ====================
+    // ==================== TAB 2: STUDIO WITH 1-TAP CHOICE CHIPS ====================
     private fun showStudioTab() {
         activeToolId = null
         highlightTab(studioTabBtn)
@@ -927,42 +921,14 @@ class MainActivity : AppCompatActivity() {
         var optInput1: EditText? = null
         var optInput2: EditText? = null
 
-        // 1-Tap Choice Buttons (Just like Telegram Bot Inline Buttons!)
         when (activeToolId) {
-            "trim" -> addChoiceChipsRow(wsCard, "Step 2: Choose Clip Duration", listOf(
-                "0s – 15s" to "0-15",
-                "0s – 30s" to "0-30",
-                "0s – 60s" to "0-60"
-            ))
-            "compress" -> addChoiceChipsRow(wsCard, "Step 2: Choose Compression Quality", listOf(
-                "720p HD" to "720",
-                "480p Light" to "480",
-                "360p Mini" to "360"
-            ))
-            "ratio" -> addChoiceChipsRow(wsCard, "Step 2: Choose Aspect Ratio", listOf(
-                "9:16 Reels" to "9:16",
-                "1:1 Square" to "1:1",
-                "16:9 YT" to "16:9"
-            ))
-            "convert" -> addChoiceChipsRow(wsCard, "Step 2: Choose Output Format", listOf(
-                "MP4 Video" to "mp4",
-                "MKV Video" to "mkv"
-            ))
-            "vspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Video Speed", listOf(
-                "0.5x Slow" to "0.5",
-                "1.5x Fast" to "1.5",
-                "2.0x Turbo" to "2.0"
-            ))
-            "aspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Audio Speed", listOf(
-                "0.8x Slow" to "0.8",
-                "1.25x Fast" to "1.25",
-                "1.5x Lecture" to "1.5"
-            ))
-            "boost" -> addChoiceChipsRow(wsCard, "Step 2: Choose Volume Boost", listOf(
-                "+150%" to "1.5",
-                "+200%" to "2.0",
-                "+300%" to "3.0"
-            ))
+            "trim" -> addChoiceChipsRow(wsCard, "Step 2: Choose Clip Duration", listOf("0s – 15s" to "0-15", "0s – 30s" to "0-30", "0s – 60s" to "0-60"))
+            "compress" -> addChoiceChipsRow(wsCard, "Step 2: Choose Compression Quality", listOf("720p HD" to "720", "480p Light" to "480", "360p Mini" to "360"))
+            "ratio" -> addChoiceChipsRow(wsCard, "Step 2: Choose Aspect Ratio", listOf("9:16 Reels" to "9:16", "1:1 Square" to "1:1", "16:9 YT" to "16:9"))
+            "convert" -> addChoiceChipsRow(wsCard, "Step 2: Choose Output Format", listOf("MP4 Video" to "mp4", "MKV Video" to "mkv"))
+            "vspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Video Speed", listOf("0.5x Slow" to "0.5", "1.5x Fast" to "1.5", "2.0x Turbo" to "2.0"))
+            "aspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Audio Speed", listOf("0.8x Slow" to "0.8", "1.25x Fast" to "1.25", "1.5x Lecture" to "1.5"))
+            "boost" -> addChoiceChipsRow(wsCard, "Step 2: Choose Volume Boost", listOf("+150%" to "1.5", "+200%" to "2.0", "+300%" to "3.0"))
             "mp3tag" -> {
                 optInput1 = EditText(this).apply {
                     hint = "Song Title"; setText("Solvrik Track")
@@ -1261,7 +1227,8 @@ class MainActivity : AppCompatActivity() {
             if (launch != null) {
                 startActivity(launch)
             } else {
-                enqueueSystemApkDownload("Solvrik-Store.apk", "https://github.com/solvrikhq/solvrik-app/releases/latest/download/Solvrik-Store.apk")
+                showDownloaderTab()
+                startDirectStreamDownload("Solvrik-Store", "https://github.com/solvrikhq/solvrik-app/releases/latest/download/Solvrik-Store.apk", "apk")
             }
         })
 
@@ -1347,7 +1314,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v2.4.0: 1-Tap Choice Chips in Studio + Crash-Free Downloader.")
+                        .setMessage("• $ann\n\n• Solvrik Media v2.4.1: Direct In-App Updates + 1-Tap Choice Chips.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Throwable) { mainHandler.post { toast("Notifications load nahi ho payi") } }
