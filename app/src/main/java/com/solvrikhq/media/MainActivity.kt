@@ -2,6 +2,7 @@ package com.solvrikhq.media
 
 import android.Manifest
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ClipboardManager
@@ -22,7 +23,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -69,7 +69,7 @@ class MainActivity : AppCompatActivity() {
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val currentMediaVersionCode = 14
+    private val currentMediaVersionCode = 15
     private val storeJsonUrl = "https://solvrikhq.github.io/store.json"
     private var engineReady = false
     @Volatile private var isDlBusy = false
@@ -98,7 +98,7 @@ class MainActivity : AppCompatActivity() {
     private var liveDlCancelBtn: Button? = null
     private var liveDlOpenBtn: Button? = null
 
-    // Studio Workspace State
+    // Studio Workspace State (1-Tap Choice Chips — Zero Typing Needed!)
     private var activeToolId: String? = null
     private var activeToolTitle: String = ""
     private var activeToolDesc: String = ""
@@ -107,6 +107,8 @@ class MainActivity : AppCompatActivity() {
     private var selectedFileName: String = ""
     private var selectedSecondAudioUri: Uri? = null
     private var selectedSecondAudioName: String = ""
+    private var chosenOption1: String = ""
+    private var chosenOption2: String = ""
 
     // System Theme Colors
     private var cBg = 0; private var cSurface = 0; private var cCard = 0; private var cInput = 0
@@ -141,7 +143,7 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
-                mainHandler.post { engineBadge.text = "v2.3.1 • Fast Hybrid Ready" }
+                mainHandler.post { engineBadge.text = "v2.4 • Engine Ready" }
                 val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
                 val lastUpd = prefs.getLong("last_yt_upd", 0L)
                 if (System.currentTimeMillis() - lastUpd > 86_400_000L) {
@@ -151,7 +153,7 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Exception) {
                     }
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 engineReady = false
                 mainHandler.post { engineBadge.text = "Engine Init Failed" }
             }
@@ -246,16 +248,15 @@ class MainActivity : AppCompatActivity() {
                     val app = apps.getJSONObject(i)
                     if (app.optString("packageName") == packageName) {
                         val remoteCode = app.optInt("versionCode", currentMediaVersionCode)
-                        val remoteVer = app.optString("versionName", "2.3.1")
+                        val remoteVer = app.optString("versionName", "2.4.0")
                         val apkUrl = app.optString("apkUrl", "")
                         if (remoteCode > currentMediaVersionCode && apkUrl.isNotBlank()) {
                             mainHandler.post {
                                 AlertDialog.Builder(this)
                                     .setTitle("🚀 Solvrik Media Update (v$remoteVer)")
-                                    .setMessage("Solvrik Media ka naya update (v$remoteVer) aa gaya hai! Direct update karne ke liye neeche button dabayein.")
+                                    .setMessage("Solvrik Media ka naya update (v$remoteVer) aa gaya hai! System Download Manager se seedha update karein.")
                                     .setPositiveButton("⬇️ Update Now") { _, _ ->
-                                        startDirectStreamDownload("Solvrik-Media-v$remoteVer", apkUrl, "apk")
-                                        toast("Downloading Solvrik Media v$remoteVer...")
+                                        enqueueSystemApkDownload("Solvrik-Media-v$remoteVer.apk", apkUrl)
                                     }
                                     .setNegativeButton("Later", null)
                                     .show()
@@ -264,8 +265,25 @@ class MainActivity : AppCompatActivity() {
                         break
                     }
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun enqueueSystemApkDownload(fileName: String, apkUrl: String) {
+        try {
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val req = DownloadManager.Request(Uri.parse(apkUrl)).apply {
+                setTitle(fileName)
+                setDescription("Solvrik Official Update")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                setMimeType("application/vnd.android.package-archive")
+            }
+            dm.enqueue(req)
+            toast("⬇️ Downloading in notification bar! Complete hote hi tap karke Install karein.")
+        } catch (_: Throwable) {
+            openUrl(apkUrl)
         }
     }
 
@@ -282,7 +300,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 1: FAST PARALLEL DOWNLOADER ====================
+    // ==================== TAB 1: CRASH-PROOF FAST DOWNLOADER ====================
     private fun showDownloaderTab() {
         highlightTab(dlTabBtn)
         contentContainer.removeAllViews()
@@ -355,7 +373,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
             setOnClickListener {
                 cancelDirectDl.set(true)
-                try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
+                try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Throwable) {}
                 isDlBusy = false; dlProgressPct = 0
                 dlStatusMessage = "Task cancelled"; progressBar.visibility = View.GONE; visibility = View.GONE
                 statusText.text = dlStatusMessage; clearNotification()
@@ -413,14 +431,14 @@ class MainActivity : AppCompatActivity() {
                         conn.readTimeout = 4500
                         conn.setRequestProperty("User-Agent", "Mozilla/5.0")
                         if (conn.responseCode == 200) JSONObject(conn.inputStream.bufferedReader().readText()) else null
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         null
                     }
                 }
             }
             val futures = pool.invokeAll(tasks, 5500, TimeUnit.MILLISECONDS)
             for (f in futures) {
-                val json = try { if (!f.isCancelled) f.get() else null } catch (_: Exception) { null }
+                val json = try { if (!f.isCancelled) f.get() else null } catch (_: Throwable) { null }
                 if (json != null && json.has("title")) {
                     val title = json.optString("title", "YouTube Media")
                     val uploader = json.optString("uploader", "YouTube")
@@ -466,9 +484,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         } finally {
-            pool.shutdownNow()
+            try { pool.shutdownNow() } catch (_: Throwable) {}
         }
         return false
     }
@@ -523,17 +541,13 @@ class MainActivity : AppCompatActivity() {
         val req = YoutubeDLRequest(url)
         req.addOption("--no-playlist")
         req.addOption("--no-check-certificates")
-        val cookieFile = File(filesDir, "yt_cookies.txt")
-        if (cookieFile.exists() && cookieFile.length() > 20) {
-            req.addOption("--cookies", cookieFile.absolutePath)
-        }
         return req
     }
 
     private fun fetchVideoInfo(url: String, resultBox: LinearLayout) {
         if (isDlBusy) {
             cancelDirectDl.set(true)
-            try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
+            try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Throwable) {}
         }
         isDlBusy = true
         cancelDirectDl.set(false)
@@ -586,11 +600,11 @@ class MainActivity : AppCompatActivity() {
                     liveDlStatus?.setTextColor(Color.parseColor("#10B981")); liveDlStatus?.text = dlStatusMessage
                     populateQualityButtons(resultBox, url)
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 mainHandler.post {
                     isDlBusy = false
                     liveDlCancelBtn?.visibility = View.GONE
-                    dlStatusMessage = "❌ ${e.message?.take(130) ?: "Fetch failed"}"
+                    dlStatusMessage = "❌ ${t.message?.take(130) ?: "Fetch failed"}"
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                 }
             }
@@ -598,12 +612,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDirectStreamDownload(title: String, streamUrl: String, ext: String) {
-        if (isDlBusy) return
+        if (isDlBusy) {
+            toast("Ek download pehle se chal raha hai — Cancel dabayein")
+            return
+        }
         isDlBusy = true
         cancelDirectDl.set(false)
         dlProgressPct = 0
         lastDownloadedFile = null
-        dlStatusMessage = "Connecting high-speed stream..."
+        dlStatusMessage = "Connecting stream..."
 
         liveDlOpenBtn?.visibility = View.GONE
         liveDlProgress?.visibility = View.VISIBLE
@@ -629,7 +646,7 @@ class MainActivity : AppCompatActivity() {
                 val total = conn.contentLengthLong
                 val input = conn.inputStream
                 val output = FileOutputStream(stageFile)
-                val buf = ByteArray(32768)
+                val buf = ByteArray(16384)
                 var read: Int
                 var dl = 0L
                 var lastUiUpdate = 0L
@@ -642,26 +659,24 @@ class MainActivity : AppCompatActivity() {
                     output.write(buf, 0, read)
                     dl += read
                     val now = System.currentTimeMillis()
-                    if (total > 0 && now - lastUiUpdate > 250) {
+                    if (now - lastUiUpdate > 300) {
                         lastUiUpdate = now
-                        val p = ((dl * 100) / total).toInt().coerceIn(0, 100)
                         val mbDone = String.format("%.1f", dl / (1024.0 * 1024.0))
-                        val mbTotal = String.format("%.1f", total / (1024.0 * 1024.0))
-                        dlProgressPct = p
-                        dlStatusMessage = "Downloading... $p% ($mbDone / $mbTotal MB)"
-                        showProgressNotification("Downloading Media", "$p% ($mbDone / $mbTotal MB)", p)
-                        mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+                        if (total > 0) {
+                            val p = ((dl * 100) / total).toInt().coerceIn(0, 100)
+                            val mbTotal = String.format("%.1f", total / (1024.0 * 1024.0))
+                            dlProgressPct = p
+                            dlStatusMessage = "Downloading... $p% ($mbDone / $mbTotal MB)"
+                            showProgressNotification("Downloading Media", "$p% ($mbDone / $mbTotal MB)", p)
+                            mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+                        } else {
+                            dlStatusMessage = "Downloading... $mbDone MB"
+                            showProgressNotification("Downloading Media", "$mbDone MB", 0)
+                            mainHandler.post { liveDlStatus?.text = dlStatusMessage }
+                        }
                     }
                 }
                 output.flush(); output.close(); input.close()
-
-                if (ext == "apk") {
-                    mainHandler.post {
-                        isDlBusy = false; liveDlProgress?.progress = 100; liveDlCancelBtn?.visibility = View.GONE
-                        clearNotification(); openSavedFile(stageFile)
-                    }
-                    return@execute
-                }
 
                 val savedFile = exportToDownloads(stageFile, safeName)
                 stageFile.delete()
@@ -677,10 +692,10 @@ class MainActivity : AppCompatActivity() {
                     liveDlOpenBtn?.text = "▶️ Open ${savedFile.name.take(26)}"
                     liveDlOpenBtn?.setOnClickListener { openSavedFile(savedFile) }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 mainHandler.post {
                     isDlBusy = false
-                    dlStatusMessage = "❌ ${e.message?.take(120) ?: "Failed"}"
+                    dlStatusMessage = "❌ ${t.message?.take(120) ?: "Failed"}"
                     liveDlProgress?.visibility = View.GONE; liveDlCancelBtn?.visibility = View.GONE
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
@@ -691,7 +706,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startYtDlpDownload(url: String, formatCode: String, isAudio: Boolean) {
         if (isDlBusy) {
-            try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Exception) {}
+            try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Throwable) {}
         }
         isDlBusy = true; dlProgressPct = 0; lastDownloadedFile = null
         dlStatusMessage = "Starting download..."
@@ -739,10 +754,10 @@ class MainActivity : AppCompatActivity() {
                     liveDlOpenBtn?.text = "▶️ Open ${savedFile.name.take(26)}"
                     liveDlOpenBtn?.setOnClickListener { openSavedFile(savedFile) }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 mainHandler.post {
                     isDlBusy = false
-                    dlStatusMessage = "❌ Error: ${e.message?.take(120) ?: "Failed"}"
+                    dlStatusMessage = "❌ Error: ${t.message?.take(120) ?: "Failed"}"
                     liveDlProgress?.visibility = View.GONE; liveDlCancelBtn?.visibility = View.GONE
                     liveDlStatus?.setTextColor(Color.parseColor("#EF4444")); liveDlStatus?.text = dlStatusMessage
                     clearNotification()
@@ -751,7 +766,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 2: ALL 16 STUDIO TOOLS (WORKING ENGINE) ====================
+    // ==================== TAB 2: STUDIO WITH 1-TAP CHOICE CHIPS (ZERO TYPING) ====================
     private fun showStudioTab() {
         activeToolId = null
         highlightTab(studioTabBtn)
@@ -760,13 +775,13 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(sectionHeading("🎬 VIDEO STUDIO (10 ON-DEVICE TOOLS)"))
         val videoTools = listOf(
             ToolItem("v2mp3", "🎵", "Video → Audio", "Extract HD Opus/OGG", "video/*"),
-            ToolItem("trim", "✂️", "Trim / Cutter", "Cut start–end sec", "video/*"),
-            ToolItem("compress", "📦", "Compress Video", "Reduce file MB", "video/*"),
+            ToolItem("trim", "✂️", "Trim / Cutter", "Cut video preset clip", "video/*"),
+            ToolItem("compress", "📦", "Compress Video", "720p / 480p size saver", "video/*"),
             ToolItem("mute", "🔇", "Mute Video", "Remove audio", "video/*"),
             ToolItem("v2gif", "🎞️", "Video → GIF", "10s smooth GIF", "video/*"),
             ToolItem("convert", "🔄", "Format Convert", "MP4 / MKV switch", "video/*"),
             ToolItem("ratio", "📐", "Crop Ratio", "9:16, 1:1, 16:9", "video/*"),
-            ToolItem("vspeed", "⚡", "Video Speed", "1.5x / 0.5x Slow", "video/*"),
+            ToolItem("vspeed", "⚡", "Video Speed", "0.5x / 1.5x / 2.0x", "video/*"),
             ToolItem("addsong", "🎶", "Add Song", "Mix audio + video", "video/*"),
             ToolItem("thumb", "🖼️", "Extract Frame", "Save HD JPG photo", "video/*")
         )
@@ -777,8 +792,8 @@ class MainActivity : AppCompatActivity() {
             ToolItem("a2voice", "🎙️", "Audio → Voice", "OGG voice note", "audio/*"),
             ToolItem("voice2mp3", "🎵", "Voice → Audio", "Convert to HD OGG", "audio/*"),
             ToolItem("lofi", "🎧", "Slowed+Reverb", "Lo-Fi chill FX", "audio/*"),
-            ToolItem("aspeed", "⚡", "Audio Speed", "1.5x lecture boost", "audio/*"),
-            ToolItem("boost", "🔊", "Volume Boost", "+200% loud audio", "audio/*"),
+            ToolItem("aspeed", "⚡", "Audio Speed", "0.8x / 1.25x / 1.5x", "audio/*"),
+            ToolItem("boost", "🔊", "Volume Boost", "+150% / +200% / +300%", "audio/*"),
             ToolItem("mp3tag", "🏷️", "Audio Tag Edit", "Title & Artist", "audio/*")
         )
         addTwoColumnToolGrid(audioTools)
@@ -824,7 +839,51 @@ class MainActivity : AppCompatActivity() {
     private fun openToolWorkspace(id: String, title: String, desc: String, mime: String) {
         activeToolId = id; activeToolTitle = title; activeToolDesc = desc; activeToolMime = mime
         selectedFileUri = null; selectedFileName = ""; selectedSecondAudioUri = null; selectedSecondAudioName = ""
+        chosenOption1 = when (id) {
+            "trim" -> "0-15"
+            "compress" -> "720"
+            "ratio" -> "9:16"
+            "convert" -> "mp4"
+            "vspeed" -> "1.5"
+            "aspeed" -> "1.5"
+            "boost" -> "2.0"
+            else -> ""
+        }
+        chosenOption2 = ""
         renderToolWorkspace()
+    }
+
+    private fun addChoiceChipsRow(parent: LinearLayout, label: String, choices: List<Pair<String, String>>) {
+        parent.addView(TextView(this).apply {
+            text = label; setTextColor(cMuted); textSize = 12f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(4), 0, dp(6))
+        })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
+        }
+        for ((idx, pair) in choices.withIndex()) {
+            val (btnText, value) = pair
+            val isSelected = (chosenOption1 == value)
+            row.addView(Button(this).apply {
+                text = btnText
+                setTextColor(if (isSelected) Color.WHITE else cText)
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                background = GradientDrawable().apply {
+                    setColor(if (isSelected) Color.parseColor("#2563EB") else cInput)
+                    setStroke(dp(1), if (isSelected) Color.parseColor("#3B82F6") else cStroke)
+                    cornerRadius = dp(9).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) marginStart = dp(5)
+                }
+                setOnClickListener {
+                    chosenOption1 = value
+                    renderToolWorkspace()
+                }
+            })
+        }
+        parent.addView(row)
     }
 
     private fun renderToolWorkspace() {
@@ -868,44 +927,42 @@ class MainActivity : AppCompatActivity() {
         var optInput1: EditText? = null
         var optInput2: EditText? = null
 
+        // 1-Tap Choice Buttons (Just like Telegram Bot Inline Buttons!)
         when (activeToolId) {
-            "trim" -> {
-                optInput1 = EditText(this).apply {
-                    hint = "Start Second (e.g. 0)"; setText("0"); inputType = InputType.TYPE_CLASS_NUMBER
-                    setTextColor(cText); setHintTextColor(cMuted); background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
-                }
-                optInput2 = EditText(this).apply {
-                    hint = "End Second (e.g. 15)"; setText("15"); inputType = InputType.TYPE_CLASS_NUMBER
-                    setTextColor(cText); setHintTextColor(cMuted); background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
-                }
-                wsCard.addView(optInput1); wsCard.addView(optInput2)
-            }
-            "ratio" -> {
-                optInput1 = EditText(this).apply {
-                    hint = "Ratio: 9:16, 1:1, or 16:9"; setText("9:16")
-                    setTextColor(cText); setHintTextColor(cMuted); background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
-                }
-                wsCard.addView(optInput1)
-            }
-            "convert" -> {
-                optInput1 = EditText(this).apply {
-                    hint = "Format: mp4 or mkv"; setText("mp4")
-                    setTextColor(cText); setHintTextColor(cMuted); background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
-                }
-                wsCard.addView(optInput1)
-            }
-            "vspeed", "aspeed" -> {
-                optInput1 = EditText(this).apply {
-                    hint = "Speed: 1.5, 2.0, or 0.5"; setText("1.5")
-                    setTextColor(cText); setHintTextColor(cMuted); background = cardDrawable(cInput, cStroke); setPadding(dp(12), dp(10), dp(12), dp(10))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
-                }
-                wsCard.addView(optInput1)
-            }
+            "trim" -> addChoiceChipsRow(wsCard, "Step 2: Choose Clip Duration", listOf(
+                "0s – 15s" to "0-15",
+                "0s – 30s" to "0-30",
+                "0s – 60s" to "0-60"
+            ))
+            "compress" -> addChoiceChipsRow(wsCard, "Step 2: Choose Compression Quality", listOf(
+                "720p HD" to "720",
+                "480p Light" to "480",
+                "360p Mini" to "360"
+            ))
+            "ratio" -> addChoiceChipsRow(wsCard, "Step 2: Choose Aspect Ratio", listOf(
+                "9:16 Reels" to "9:16",
+                "1:1 Square" to "1:1",
+                "16:9 YT" to "16:9"
+            ))
+            "convert" -> addChoiceChipsRow(wsCard, "Step 2: Choose Output Format", listOf(
+                "MP4 Video" to "mp4",
+                "MKV Video" to "mkv"
+            ))
+            "vspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Video Speed", listOf(
+                "0.5x Slow" to "0.5",
+                "1.5x Fast" to "1.5",
+                "2.0x Turbo" to "2.0"
+            ))
+            "aspeed" -> addChoiceChipsRow(wsCard, "Step 2: Choose Audio Speed", listOf(
+                "0.8x Slow" to "0.8",
+                "1.25x Fast" to "1.25",
+                "1.5x Lecture" to "1.5"
+            ))
+            "boost" -> addChoiceChipsRow(wsCard, "Step 2: Choose Volume Boost", listOf(
+                "+150%" to "1.5",
+                "+200%" to "2.0",
+                "+300%" to "3.0"
+            ))
             "mp3tag" -> {
                 optInput1 = EditText(this).apply {
                     hint = "Song Title"; setText("Solvrik Track")
@@ -965,7 +1022,9 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val uri = selectedFileUri ?: run { toast("Pehle Step 1 mein file select karein"); return@setOnClickListener }
                 if (activeToolId == "addsong" && selectedSecondAudioUri == null) { toast("Step 2 mein song/audio select karein"); return@setOnClickListener }
-                executeNativeFFmpegTool(uri, activeToolId ?: "", optInput1?.text?.toString()?.trim() ?: "", optInput2?.text?.toString()?.trim() ?: "", statusTxt, cancelStudioBtn, openOutBtn)
+                val p1 = optInput1?.text?.toString()?.trim() ?: chosenOption1
+                val p2 = optInput2?.text?.toString()?.trim() ?: chosenOption2
+                executeNativeFFmpegTool(uri, activeToolId ?: "", p1, p2, statusTxt, cancelStudioBtn, openOutBtn)
             }
         }
 
@@ -996,7 +1055,7 @@ class MainActivity : AppCompatActivity() {
         openOutBtn: Button
     ) {
         if (isStudioBusy) {
-            try { activeFFmpegProcess?.destroyForcibly() } catch (_: Exception) {}
+            try { activeFFmpegProcess?.destroyForcibly() } catch (_: Throwable) {}
             isStudioBusy = false
         }
         isStudioBusy = true
@@ -1026,10 +1085,15 @@ class MainActivity : AppCompatActivity() {
                 val (finalName, args) = when (toolId) {
                     "v2mp3" -> "Solvrik_Audio_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-vn", "-c:a", "libopus", "-b:a", "128k")
                     "trim" -> {
-                        val s = p1.ifBlank { "0" }; val e = p2.ifBlank { "15" }
+                        val parts = p1.split("-")
+                        val s = parts.getOrNull(0) ?: "0"
+                        val e = parts.getOrNull(1) ?: "15"
                         "Solvrik_Trim_$ts.mp4" to listOf("-y", "-ss", s, "-to", e, "-i", in1.absolutePath, "-c", "copy")
                     }
-                    "compress" -> "Solvrik_Compressed_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-vf", "scale=-2:720", "-c:v", "mpeg4", "-q:v", "8", "-c:a", "aac")
+                    "compress" -> {
+                        val height = p1.ifBlank { "720" }
+                        "Solvrik_Compressed_${height}p_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-vf", "scale=-2:$height", "-c:v", "mpeg4", "-q:v", "8", "-c:a", "aac")
+                    }
                     "mute" -> "Solvrik_Muted_$ts.mp4" to listOf("-y", "-i", in1.absolutePath, "-an", "-c:v", "copy")
                     "v2gif" -> "Solvrik_Gif_$ts.gif" to listOf("-y", "-t", "10", "-i", in1.absolutePath, "-vf", "fps=10,scale=360:-1:flags=lanczos")
                     "convert" -> {
@@ -1053,7 +1117,10 @@ class MainActivity : AppCompatActivity() {
                         val spd = p1.toDoubleOrNull()?.coerceIn(0.5, 2.0) ?: 1.5
                         "Solvrik_FastAudio_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "atempo=$spd", "-c:a", "libopus", "-b:a", "128k")
                     }
-                    "boost" -> "Solvrik_Boosted_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "volume=2.0", "-c:a", "libopus", "-b:a", "128k")
+                    "boost" -> {
+                        val vol = p1.ifBlank { "2.0" }
+                        "Solvrik_Boosted_$ts.ogg" to listOf("-y", "-i", in1.absolutePath, "-af", "volume=$vol", "-c:a", "libopus", "-b:a", "128k")
+                    }
                     "mp3tag" -> {
                         val title = p1.ifBlank { "Solvrik Track" }
                         val artist = p2.ifBlank { "Solvrik Media" }
@@ -1101,12 +1168,12 @@ class MainActivity : AppCompatActivity() {
                         clearNotification()
                     }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 mainHandler.post {
                     isStudioBusy = false
                     cancelBtn.visibility = View.GONE
                     statusTxt.setTextColor(Color.parseColor("#EF4444"))
-                    statusTxt.text = "❌ Error: ${e.message}"
+                    statusTxt.text = "❌ Error: ${t.message}"
                     clearNotification()
                 }
             }
@@ -1140,7 +1207,7 @@ class MainActivity : AppCompatActivity() {
                     FileOutputStream(destFile).use { out -> inp.copyTo(out) }
                 }
                 scanMediaFile(destFile)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 val appDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
                 val fallback = File(appDir, displayName)
                 FileInputStream(sourceFile).use { inp ->
@@ -1182,7 +1249,7 @@ class MainActivity : AppCompatActivity() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
 
         contentContainer.addView(sectionHeading("SOLVRIK STORE (OFFICIAL HUB)"))
-        val storeInstalled = try { packageManager.getPackageInfo("com.solvrikhq.store", 0); true } catch (_: Exception) { false }
+        val storeInstalled = try { packageManager.getPackageInfo("com.solvrikhq.store", 0); true } catch (_: Throwable) { false }
         contentContainer.addView(menuAppBox(
             icon = "🏪",
             title = "Solvrik Store",
@@ -1194,8 +1261,7 @@ class MainActivity : AppCompatActivity() {
             if (launch != null) {
                 startActivity(launch)
             } else {
-                startDirectStreamDownload("Solvrik-Store", "https://github.com/solvrikhq/solvrik-app/releases/latest/download/Solvrik-Store.apk", "apk")
-                toast("Downloading Solvrik Store APK...")
+                enqueueSystemApkDownload("Solvrik-Store.apk", "https://github.com/solvrikhq/solvrik-app/releases/latest/download/Solvrik-Store.apk")
             }
         })
 
@@ -1232,7 +1298,7 @@ class MainActivity : AppCompatActivity() {
                 try {
                     YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.NIGHTLY)
                     mainHandler.post { toast("✅ Engine Updated!") }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     mainHandler.post { toast("❌ Update failed: ${e.message}") }
                 }
             }
@@ -1281,10 +1347,10 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media v2.3.1: Crash-free fast downloads + all 16 Studio tools.")
+                        .setMessage("• $ann\n\n• Solvrik Media v2.4.0: 1-Tap Choice Chips in Studio + Crash-Free Downloader.")
                         .setPositiveButton("OK", null).show()
                 }
-            } catch (_: Exception) { mainHandler.post { toast("Notifications load nahi ho payi") } }
+            } catch (_: Throwable) { mainHandler.post { toast("Notifications load nahi ho payi") } }
         }
     }
 
@@ -1346,7 +1412,7 @@ class MainActivity : AppCompatActivity() {
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
             val intent = Intent(Intent.ACTION_VIEW).apply { setDataAndType(uri, mime); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             startActivity(Intent.createChooser(intent, "Open with"))
-        } catch (e: Exception) { toast("File open nahi ho payi: ${e.message}") }
+        } catch (e: Throwable) { toast("File open nahi ho payi: ${e.message}") }
     }
 
     private fun copyUriToCache(uri: Uri, prefix: String): File {
@@ -1403,7 +1469,7 @@ class MainActivity : AppCompatActivity() {
         catch (_: Exception) { openUrl("https://telegram.me/$clean") }
     }
 
-    private fun openUrl(url: String) { try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) {} }
+    private fun openUrl(url: String) { try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Throwable) {} }
     private fun toast(msg: String) { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }
