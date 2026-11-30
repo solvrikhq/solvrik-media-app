@@ -634,7 +634,7 @@ class MainActivity : AppCompatActivity() {
                 var dl = 0L
                 var lastUiUpdate = 0L
 
-                while (input.read(buffer = buf).also { read = it } != -1) {
+                while (input.read(buf).also { read = it } != -1) {
                     if (cancelDirectDl.get()) {
                         output.close(); input.close(); stageFile.delete()
                         throw Exception("Cancelled by user")
