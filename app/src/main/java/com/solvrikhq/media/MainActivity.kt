@@ -623,10 +623,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildYtDlpRequest(url: String): YoutubeDLRequest {
+    private fun buildYtDlpRequest(url: String, clientProfile: String = "android"): YoutubeDLRequest {
         val req = YoutubeDLRequest(url)
         req.addOption("--no-playlist")
         req.addOption("--no-check-certificates")
+        req.addOption("--no-warnings")
+        if (url.contains("youtu", true)) {
+            req.addOption("--extractor-args", "youtube:player_client=$clientProfile")
+        }
         return req
     }
 
@@ -657,7 +661,11 @@ class MainActivity : AppCompatActivity() {
                         FFmpeg.getInstance().init(applicationContext)
                         engineReady = true
                     }
-                    val info = YoutubeDL.getInstance().getInfo(buildYtDlpRequest(url))
+                    val info = try {
+                        YoutubeDL.getInstance().getInfo(buildYtDlpRequest(url, "android"))
+                    } catch (_: Throwable) {
+                        YoutubeDL.getInstance().getInfo(buildYtDlpRequest(url, "web"))
+                    }
                     fetchedTitle = info.title ?: "Media File"
                     fetchedChannel = info.uploader ?: "Direct Link"
                     val durSec = info.duration
@@ -808,6 +816,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun runSingleYtDlpAttempt(stageDir: File, url: String, formatCode: String, isAudio: Boolean, clientProfile: String): File {
+        stageDir.listFiles()?.forEach { it.delete() }
+        val request = buildYtDlpRequest(url, clientProfile)
+        request.addOption("-o", "${stageDir.absolutePath}/%(title).50s.%(ext)s")
+        if (isAudio) {
+            request.addOption("-x")
+            request.addOption("--audio-format", formatCode)
+        } else {
+            request.addOption("-f", "$formatCode/best")
+            request.addOption("--merge-output-format", "mp4")
+        }
+        YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
+            val p = progress.toInt().coerceIn(0, 100)
+            dlProgressPct = p; dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
+            showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
+            mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
+        }
+        return stageDir.listFiles()?.maxByOrNull { it.lastModified() }
+            ?: throw Exception("Output file not created")
+    }
+
     private fun startYtDlpDownload(url: String, formatCode: String, isAudio: Boolean) {
         if (isDlBusy) {
             try { YoutubeDL.getInstance().destroyProcessById(dlProcessId) } catch (_: Throwable) {}
@@ -822,27 +851,11 @@ class MainActivity : AppCompatActivity() {
         executor.execute {
             try {
                 val stageDir = File(cacheDir, "dl_stage").apply { if (!exists()) mkdirs() }
-                stageDir.listFiles()?.forEach { it.delete() }
-
-                val request = buildYtDlpRequest(url)
-                request.addOption("-o", "${stageDir.absolutePath}/%(title).50s.%(ext)s")
-                if (isAudio) {
-                    request.addOption("-x")
-                    request.addOption("--audio-format", formatCode)
-                } else {
-                    request.addOption("-f", formatCode)
-                    request.addOption("--merge-output-format", "mp4")
+                val stagedFile = try {
+                    runSingleYtDlpAttempt(stageDir, url, formatCode, isAudio, "android")
+                } catch (_: Throwable) {
+                    runSingleYtDlpAttempt(stageDir, url, formatCode, isAudio, "web")
                 }
-
-                YoutubeDL.getInstance().execute(request, dlProcessId) { progress, eta, _ ->
-                    val p = progress.toInt().coerceIn(0, 100)
-                    dlProgressPct = p; dlStatusMessage = "Downloading... $p% (ETA: ${eta}s)"
-                    showProgressNotification("Downloading Media", "$p% (ETA: ${eta}s)", p)
-                    mainHandler.post { liveDlProgress?.progress = p; liveDlStatus?.text = dlStatusMessage }
-                }
-
-                val stagedFile = stageDir.listFiles()?.maxByOrNull { it.lastModified() }
-                    ?: throw Exception("Output file not created")
 
                 val savedFile = exportToDownloads(stagedFile, stagedFile.name)
                 stagedFile.delete()
