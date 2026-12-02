@@ -144,7 +144,7 @@ class MainActivity : AppCompatActivity() {
         applySystemColors()
         setupNotificationChannel()
         requestNotificationPermissionIfNeeded()
-        syncStoreRemoteSettingsAndUpdate()
+        checkAppSelfUpdatePopup()
         handleIncomingKeyIntent(intent)
 
         executor.execute {
@@ -285,7 +285,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isAppKeyModeEnabled(): Boolean {
-        return getSharedPreferences("solvrik_prefs", MODE_PRIVATE).getBoolean("app_key_mode", false)
+        return getSharedPreferences("solvrik_prefs", MODE_PRIVATE).getBoolean("appKeyMode", false)
     }
 
     private fun hasActive24hKey(): Boolean {
@@ -306,7 +306,7 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
         val token = UUID.randomUUID().toString().replace("-", "").take(12)
         prefs.edit().putString("pending_app_key_token", token).apply()
-        val baseUrl = (prefs.getString("app_key_verify_url", defaultVerifyUrl) ?: defaultVerifyUrl).trim().ifBlank { defaultVerifyUrl }
+        val baseUrl = (prefs.getString("keyVerifyUrl", defaultVerifyUrl) ?: defaultVerifyUrl).trim().ifBlank { defaultVerifyUrl }
         val sep = if (baseUrl.contains("?")) "&" else "?"
         val encTok = URLEncoder.encode(token, "UTF-8")
         return "${baseUrl}${sep}app=media&token=${encTok}"
@@ -328,7 +328,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun syncStoreRemoteSettingsAndUpdate() {
+    private fun checkAppSelfUpdatePopup() {
         executor.execute {
             try {
                 val conn = URL("$storeJsonUrl?t=${System.currentTimeMillis()}").openConnection() as HttpURLConnection
@@ -341,8 +341,8 @@ class MainActivity : AppCompatActivity() {
                         val appKeyMode = app.optBoolean("appKeyMode", false)
                         val keyVerifyUrl = app.optString("keyVerifyUrl", defaultVerifyUrl)
                         getSharedPreferences("solvrik_prefs", MODE_PRIVATE).edit()
-                            .putBoolean("app_key_mode", appKeyMode)
-                            .putString("app_key_verify_url", keyVerifyUrl)
+                            .putBoolean("appKeyMode", appKeyMode)
+                            .putString("keyVerifyUrl", keyVerifyUrl)
                             .apply()
 
                         val remoteCode = app.optInt("versionCode", currentMediaVersionCode)
