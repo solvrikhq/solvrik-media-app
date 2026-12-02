@@ -70,8 +70,8 @@ class MainActivity : AppCompatActivity() {
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val currentMediaVersionCode = 17
-    private val currentVersionLabel = "v2.4.2"
+    private val currentMediaVersionCode = 18
+    private val currentVersionLabel = "v2.4.3"
     private val storeJsonUrl = "https://solvrikhq.github.io/store.json"
     private val storePwaUrl = "https://solvrikhq.github.io/app.html"
     private val websiteUrl = "https://solvrikhq.github.io/"
