@@ -50,8 +50,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
-import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -70,14 +68,13 @@ class MainActivity : AppCompatActivity() {
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val currentMediaVersionCode = 18
-    private val currentVersionLabel = "v2.4.3"
+    private val currentMediaVersionCode = 19
+    private val currentVersionLabel = "v2.4.4"
     private val storeJsonUrl = "https://solvrikhq.github.io/store.json"
     private val storePwaUrl = "https://solvrikhq.github.io/app.html"
     private val websiteUrl = "https://solvrikhq.github.io/"
     private val mediaPwaUrl = "https://solvrikhq.github.io/media.html"
     private val studioWebUrl = "https://solvrikhq.github.io/studio.html"
-    private val defaultVerifyUrl = "https://solvrikhq.github.io/verify.html"
 
     private var engineReady = false
     @Volatile private var isDlBusy = false
@@ -145,7 +142,6 @@ class MainActivity : AppCompatActivity() {
         setupNotificationChannel()
         requestNotificationPermissionIfNeeded()
         checkAppSelfUpdatePopup()
-        handleIncomingKeyIntent(intent)
 
         executor.execute {
             try {
@@ -246,86 +242,9 @@ class MainActivity : AppCompatActivity() {
         showDownloaderTab()
     }
 
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleIncomingKeyIntent(intent)
-    }
-
-    private fun handleIncomingKeyIntent(intent: Intent?) {
-        val data: Uri = intent?.data ?: return
-        if (data.scheme.equals("solvrikmedia", true) && data.host.equals("key", true)) {
-            val token = (data.getQueryParameter("token") ?: "").trim()
-            val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
-            val expectedToken = prefs.getString("pending_app_key_token", "") ?: ""
-            val usedTokens = prefs.getStringSet("used_app_key_tokens", mutableSetOf())?.toMutableSet() ?: mutableSetOf()
-
-            if (token.isNotBlank() && !usedTokens.contains(token) && (expectedToken.isBlank() || token == expectedToken)) {
-                val untilMs = System.currentTimeMillis() + 86_400_000L
-                usedTokens.add(token)
-                prefs.edit()
-                    .putLong("app_key_until_ms", untilMs)
-                    .remove("pending_app_key_token")
-                    .putStringSet("used_app_key_tokens", usedTokens)
-                    .apply()
-                mainHandler.post {
-                    toast("🔑 24-Hour Key Activated!")
-                    AlertDialog.Builder(this)
-                        .setTitle("🔑 24-Hour Key Activated")
-                        .setMessage("Aapki 24-Hour Key activate ho gayi hai! Ab aap 24 ghante tak Solvrik Media use kar sakte hain.")
-                        .setPositiveButton("OK", null)
-                        .show()
-                }
-            } else if (token.isNotBlank()) {
-                mainHandler.post {
-                    toast("⚠️ Key link invalid ya pehle use ho chuka hai.")
-                }
-            }
-        }
-    }
-
-    private fun isAppKeyModeEnabled(): Boolean {
-        return getSharedPreferences("solvrik_prefs", MODE_PRIVATE).getBoolean("appKeyMode", false)
-    }
-
-    private fun hasActive24hKey(): Boolean {
-        val untilMs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE).getLong("app_key_until_ms", 0L)
-        return untilMs > System.currentTimeMillis()
-    }
-
-    private fun getKeyRemainingText(): String {
-        val untilMs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE).getLong("app_key_until_ms", 0L)
-        val remMs = untilMs - System.currentTimeMillis()
-        if (remMs <= 0L) return "Expired / Not Active"
-        val hours = remMs / 3_600_000L
-        val mins = (remMs % 3_600_000L) / 60_000L
-        return "Active (${hours}h ${mins}m left)"
-    }
-
-    private fun buildAppKeyVerifyUrl(): String {
-        val prefs = getSharedPreferences("solvrik_prefs", MODE_PRIVATE)
-        val token = UUID.randomUUID().toString().replace("-", "").take(12)
-        prefs.edit().putString("pending_app_key_token", token).apply()
-        val baseUrl = (prefs.getString("keyVerifyUrl", defaultVerifyUrl) ?: defaultVerifyUrl).trim().ifBlank { defaultVerifyUrl }
-        val sep = if (baseUrl.contains("?")) "&" else "?"
-        val encTok = URLEncoder.encode(token, "UTF-8")
-        return "${baseUrl}${sep}app=media&token=${encTok}"
-    }
-
+    // 24-Hour Key System completely removed — 100% Free Direct Access
     private fun require24hKeyIfEnabled(onAllowed: () -> Unit) {
-        if (!isAppKeyModeEnabled() || hasActive24hKey()) {
-            onAllowed()
-            return
-        }
-        val keyUrl = buildAppKeyVerifyUrl()
-        AlertDialog.Builder(this)
-            .setTitle("🔑 24-Hour Key Required")
-            .setMessage("Direct 24-Hour Key activate karne ke liye neeche Get 24-Hour Key dabayein.")
-            .setPositiveButton("🔑 Get 24-Hour Key") { _, _ ->
-                openUrl(keyUrl)
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        onAllowed()
     }
 
     private fun checkAppSelfUpdatePopup() {
@@ -338,13 +257,6 @@ class MainActivity : AppCompatActivity() {
                 for (i in 0 until apps.length()) {
                     val app = apps.getJSONObject(i)
                     if (app.optString("packageName") == packageName || app.optString("id") == "media") {
-                        val appKeyMode = app.optBoolean("appKeyMode", false)
-                        val keyVerifyUrl = app.optString("keyVerifyUrl", defaultVerifyUrl)
-                        getSharedPreferences("solvrik_prefs", MODE_PRIVATE).edit()
-                            .putBoolean("appKeyMode", appKeyMode)
-                            .putString("keyVerifyUrl", keyVerifyUrl)
-                            .apply()
-
                         val remoteCode = app.optInt("versionCode", currentMediaVersionCode)
                         val remoteVer = app.optString("versionName", currentVersionLabel.removePrefix("v"))
                         val apkUrl = app.optString("apkUrl", "")
@@ -480,10 +392,8 @@ class MainActivity : AppCompatActivity() {
         fetchBtn.setOnClickListener {
             val link = urlInput.text.toString().trim()
             if (link.isBlank() || !link.startsWith("http")) { toast("Pehle sahi link paste karein"); return@setOnClickListener }
-            require24hKeyIfEnabled {
-                savedUrlInput = link
-                fetchVideoInfo(link, resultBox)
-            }
+            savedUrlInput = link
+            fetchVideoInfo(link, resultBox)
         }
     }
 
@@ -611,12 +521,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
                 setOnClickListener {
-                    require24hKeyIfEnabled {
-                        if (isDirectStreamMode) {
-                            startDirectStreamDownload(fetchedTitle, triple.first, triple.second)
-                        } else {
-                            startYtDlpDownload(url, triple.first, isAudio)
-                        }
+                    if (isDirectStreamMode) {
+                        startDirectStreamDownload(fetchedTitle, triple.first, triple.second)
+                    } else {
+                        startYtDlpDownload(url, triple.first, isAudio)
                     }
                 }
             })
@@ -951,9 +859,7 @@ class MainActivity : AppCompatActivity() {
             })
             addView(TextView(this@MainActivity).apply { text = item.sub; setTextColor(cMuted); textSize = 11f })
             setOnClickListener {
-                require24hKeyIfEnabled {
-                    openToolWorkspace(item.id, "${item.icon} ${item.title}", item.sub, item.mime)
-                }
+                openToolWorkspace(item.id, "${item.icon} ${item.title}", item.sub, item.mime)
             }
         }
     }
@@ -1128,16 +1034,14 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val uri = selectedFileUri ?: run { toast("Pehle Step 1 mein file select karein"); return@setOnClickListener }
                 if (activeToolId == "addsong" && selectedSecondAudioUri == null) { toast("Step 3 mein song/audio select karein"); return@setOnClickListener }
-                require24hKeyIfEnabled {
-                    val customTrim = optInput1?.text?.toString()?.trim() ?: ""
-                    val p1 = if (activeToolId == "trim" && customTrim.toIntOrNull() != null && customTrim.toInt() > 0) {
-                        "0-${customTrim.toInt()}"
-                    } else {
-                        optInput1?.text?.toString()?.trim()?.takeIf { activeToolId == "mp3tag" } ?: chosenOption1
-                    }
-                    val p2 = optInput2?.text?.toString()?.trim() ?: chosenOption2
-                    executeNativeFFmpegTool(uri, activeToolId ?: "", p1, p2, statusTxt, cancelStudioBtn, openOutBtn)
+                val customTrim = optInput1?.text?.toString()?.trim() ?: ""
+                val p1 = if (activeToolId == "trim" && customTrim.toIntOrNull() != null && customTrim.toInt() > 0) {
+                    "0-${customTrim.toInt()}"
+                } else {
+                    optInput1?.text?.toString()?.trim()?.takeIf { activeToolId == "mp3tag" } ?: chosenOption1
                 }
+                val p2 = optInput2?.text?.toString()?.trim() ?: chosenOption2
+                executeNativeFFmpegTool(uri, activeToolId ?: "", p1, p2, statusTxt, cancelStudioBtn, openOutBtn)
             }
         }
 
@@ -1384,7 +1288,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== TAB 4: MENU (STORE APK REMOVED + ECOSYSTEM SYNCED) ====================
+    // ==================== TAB 4: MENU ====================
     private fun showMenuTab() {
         highlightTab(menuTabBtn); contentContainer.removeAllViews()
 
@@ -1411,18 +1315,7 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(toolRow("📚", "Solvrik Notes Bot", "@SolvrikNotesBot • All-India Boards & JEE/NEET") { openTelegram("SolvrikNotesBot") })
         contentContainer.addView(toolRow("🎨", "Exam Photo & Doc Web Tool", "Exact KB Resize, Passport & QR Generator") { openUrl(studioWebUrl) })
 
-        contentContainer.addView(sectionHeading("SETTINGS, KEY & ENGINE"))
-        contentContainer.addView(toolRow(
-            "🔑",
-            "24-Hour Key Status",
-            if (isAppKeyModeEnabled()) getKeyRemainingText() else "Off (Free Access)"
-        ) {
-            if (isAppKeyModeEnabled() && !hasActive24hKey()) {
-                openUrl(buildAppKeyVerifyUrl())
-            } else {
-                toast("Key Status: ${if (isAppKeyModeEnabled()) getKeyRemainingText() else "Free Access"}")
-            }
-        })
+        contentContainer.addView(sectionHeading("SETTINGS & ENGINE"))
         contentContainer.addView(toolRow("📁", "Custom Save Folder", "Current: Downloads/${getCustomFolderName()}") {
             val input = EditText(this).apply { setText(getCustomFolderName()) }
             AlertDialog.Builder(this).setTitle("📁 Set Save Folder Name").setView(input)
@@ -1488,7 +1381,7 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post {
                     AlertDialog.Builder(this)
                         .setTitle("🔔 Solvrik Notifications")
-                        .setMessage("• $ann\n\n• Solvrik Media $currentVersionLabel: Store PWA Synced + 16 Studio Tools.")
+                        .setMessage("• $ann\n\n• Solvrik Media $currentVersionLabel: 100% Free Direct Access + 16 Studio Tools.")
                         .setPositiveButton("OK", null).show()
                 }
             } catch (_: Throwable) { mainHandler.post { toast("Notifications load nahi ho payi") } }
